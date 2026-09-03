@@ -145,7 +145,7 @@ describe("WikimediaAdapter", () => {
       iiurlwidth: "1280",
       iiextmetadatalanguage: "en",
       iiextmetadatafilter:
-        "Artist|Credit|ImageDescription|LicenseShortName|LicenseUrl|UsageTerms|Copyrighted|Restrictions",
+        "Artist|Credit|ImageDescription|Categories|LicenseShortName|LicenseUrl|UsageTerms|Copyrighted|Restrictions",
     });
     expect(request).toMatchObject({ method: "GET", redirect: "manual" });
     expect(new Headers(request.headers)).toMatchObject(expect.any(Headers));
@@ -175,13 +175,13 @@ describe("WikimediaAdapter", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("skips an off-sense top result and selects a later relevant candidate from the same response", async () => {
+  it("skips a zero-overlap top result and selects a later relevant candidate", async () => {
     const offSense = page({
       index: 1,
       title: "File:Doric dialect inscription.jpg",
       photoUrl: "https://upload.wikimedia.org/wikipedia/commons/a/a1/Doric_dialect.jpg",
       sourceUrl: "https://commons.wikimedia.org/wiki/File:Doric_dialect_inscription.jpg",
-      metadata: { ImageDescription: "An inscription written in the ancient Greek dialect." },
+      metadata: { ImageDescription: "An inscription written in an ancient dialect." },
     });
     const relevant = page({ index: 2 });
     const fetchMock = vi.fn().mockResolvedValue(apiResponse([offSense, relevant]));
@@ -191,6 +191,121 @@ describe("WikimediaAdapter", () => {
 
     expect(candidate?.photoUrl).toContain("Doric_columns.jpg");
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("skips a 2D artwork and selects a representative object photo", async () => {
+    const sense: SenseCard = {
+      partOfSpeech: "noun",
+      definition:
+        "A small ornamental table, usually with a round top supported by a central pedestal or column.",
+      exampleSentence: "A marble gueridon stood beside the armchair, holding a vase of roses.",
+    };
+    const intent: VisualIntent = {
+      senseIndex: 0,
+      category: VisualCategory.OBJECT,
+      query: "gueridon pedestal table",
+      description: "A small ornamental pedestal table, typically round-topped and richly decorated.",
+    };
+    const artwork = page({
+      index: 1,
+      title: "File:Juan Gris - Le guéridon (The Pedestal Table) (1923).jpg",
+      photoUrl:
+        "https://upload.wikimedia.org/wikipedia/commons/2/21/Juan_Gris_-_Le_gu%C3%A9ridon.jpg",
+      sourceUrl:
+        "https://commons.wikimedia.org/wiki/File:Juan_Gris_-_Le_gu%C3%A9ridon_(The_Pedestal_Table)_(1923).jpg",
+      metadata: {
+        ImageDescription: null,
+        Categories:
+          "1923 paintings from France|Still life paintings by Juan Gris|" +
+          "1923 oil on canvas paintings in Switzerland",
+      },
+    });
+    const representative = page({
+      index: 2,
+      title: "File:Gueridon fontainebleau.JPG",
+      photoUrl:
+        "https://upload.wikimedia.org/wikipedia/commons/2/20/Gueridon_fontainebleau.JPG",
+      sourceUrl: "https://commons.wikimedia.org/wiki/File:Gueridon_fontainebleau.JPG",
+      metadata: {
+        ImageDescription:
+          "Pedestal table at the Château de Fontainebleau on which the treaty was signed.",
+        Categories: "Guéridons|Empire furniture|Round wooden tables",
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([representative, artwork])));
+
+    const candidate = await new WikimediaAdapter().findPhoto({
+      displayText: "gueridon",
+      sense,
+      intent,
+    });
+
+    expect(candidate?.sourceUrl).toBe(
+      "https://commons.wikimedia.org/wiki/File:Gueridon_fontainebleau.JPG",
+    );
+  });
+
+  it("keeps 2D artwork when the artwork itself is the learning target", async () => {
+    const artwork = page({
+      title: "File:Cubist portrait painting.jpg",
+      photoUrl:
+        "https://upload.wikimedia.org/wikipedia/commons/a/a2/Cubist_portrait_painting.jpg",
+      sourceUrl: "https://commons.wikimedia.org/wiki/File:Cubist_portrait_painting.jpg",
+      metadata: {
+        ImageDescription: "A Cubist portrait painting.",
+        Categories: "Cubist paintings|Portrait paintings",
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([artwork])));
+
+    const candidate = await new WikimediaAdapter().findPhoto({
+      displayText: "Cubism",
+      sense: {
+        partOfSpeech: "noun",
+        definition: "An early twentieth-century style using fragmented geometric forms.",
+        exampleSentence: "The portrait demonstrates the influence of Cubism.",
+      },
+      intent: {
+        senseIndex: 0,
+        category: VisualCategory.VISUAL_STYLE,
+        query: "Cubist portrait",
+        description: "A Cubist portrait composed from fragmented geometric forms.",
+      },
+    });
+
+    expect(candidate?.sourceUrl).toBe(
+      "https://commons.wikimedia.org/wiki/File:Cubist_portrait_painting.jpg",
+    );
+  });
+
+  it("accepts a candidate supported by one distinctive sense token", async () => {
+    const sense: SenseCard = {
+      partOfSpeech: "noun",
+      definition: "A small grove or ornamental wood in a formal garden.",
+      exampleSentence: "The palace gardens featured a shaded bosquet.",
+    };
+    const intent: VisualIntent = {
+      senseIndex: 0,
+      category: VisualCategory.PLACE,
+      query: "bosquet",
+      description: "A shaded bosquet in a formal garden.",
+    };
+    const fetchMock = vi.fn().mockResolvedValue(apiResponse([page({
+      title: "File:Versailles colonnade.jpg",
+      photoUrl:
+        "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a2/Versailles_colonnade.jpg/1280px-Versailles_colonnade.jpg",
+      sourceUrl: "https://commons.wikimedia.org/wiki/File:Versailles_colonnade.jpg",
+      metadata: { ImageDescription: "A grove in the park at Versailles." },
+    })]));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const candidate = await new WikimediaAdapter().findPhoto({
+      displayText: "bosquet",
+      sense,
+      intent,
+    });
+
+    expect(candidate?.photoUrl).toContain("Versailles_colonnade.jpg");
   });
 
   it("rejects redirects rather than following an unapproved destination", async () => {

@@ -1,4 +1,4 @@
-import type { SenseCard, VisualIntent } from "../domain/models";
+import { VisualCategory, type SenseCard, type VisualIntent } from "../domain/models";
 import { formatWikimediaCaption } from "../domain/formatting";
 import { caseFold } from "../domain/normalization";
 import {
@@ -17,12 +17,14 @@ export const MAX_WIKIMEDIA_RESPONSE_BYTES = 1_048_576;
 
 const MAX_RAW_METADATA_LENGTH = 20_000;
 const MAX_TITLE_LENGTH = 240;
+const MAX_CATEGORIES_LENGTH = 4_000;
 const MAX_DESCRIPTION_LENGTH = 500;
 const MAX_ATTRIBUTION_FIELD_LENGTH = 240;
 const MAX_LICENSE_FIELD_LENGTH = 120;
 const MAX_RESTRICTIONS_LENGTH = 240;
 const MAX_IMAGE_DIMENSION_SUM = 10_000;
 const MAX_IMAGE_ASPECT_RATIO = 20;
+const MIN_RELEVANCE_TOKEN_MATCHES = 1;
 
 const SUPPORTED_MIME_TYPES: Readonly<Record<string, true>> = {
   "image/jpeg": true,
@@ -67,6 +69,39 @@ const STOP_WORDS: Readonly<Record<string, true>> = {
   was: true,
   were: true,
   with: true,
+};
+const TWO_DIMENSIONAL_ARTWORK_TOKENS: Readonly<Record<string, true>> = {
+  draw: true,
+  drawing: true,
+  engrav: true,
+  engraving: true,
+  etch: true,
+  etching: true,
+  lithograph: true,
+  paint: true,
+  painting: true,
+  print: true,
+};
+const ARTWORK_TARGET_TOKENS: Readonly<Record<string, true>> = {
+  art: true,
+  artwork: true,
+  draw: true,
+  drawing: true,
+  engrav: true,
+  engraving: true,
+  etch: true,
+  etching: true,
+  fresco: true,
+  frescoe: true,
+  illustration: true,
+  lithograph: true,
+  mural: true,
+  paint: true,
+  painting: true,
+  portrait: true,
+  print: true,
+  watercolor: true,
+  watercolour: true,
 };
 const HTML_ENTITIES: Readonly<Record<string, string>> = {
   amp: "&",
@@ -335,6 +370,26 @@ function intersectionSize(left: ReadonlySet<string>, right: ReadonlySet<string>)
   return matches;
 }
 
+function isTwoDimensionalArtwork(categories: string): boolean {
+  const tokens = distinctiveTokens(categories);
+  for (const token of tokens) {
+    if (Object.hasOwn(TWO_DIMENSIONAL_ARTWORK_TOKENS, token)) return true;
+  }
+  const searchableCategories = caseFold(categories.normalize("NFKC"))
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
+    .trim();
+  return ` ${searchableCategories} `.includes(" 2d work ");
+}
+
+function targetsArtwork(request: WikimediaLookupRequest): boolean {
+  if (request.intent.category === VisualCategory.VISUAL_STYLE) return true;
+  const tokens = distinctiveTokens(`${request.displayText} ${request.intent.query}`);
+  for (const token of tokens) {
+    if (Object.hasOwn(ARTWORK_TARGET_TOKENS, token)) return true;
+  }
+  return false;
+}
+
 function isRelevantCandidate(
   title: string,
   description: string,
@@ -350,8 +405,8 @@ function isRelevantCandidate(
     senseTokens.delete(token);
   }
   const candidateTokens = distinctiveTokens(`${title} ${description}`);
-  return intersectionSize(primaryTokens, candidateTokens) >= 1 ||
-    intersectionSize(senseTokens, candidateTokens) >= 2;
+  return intersectionSize(primaryTokens, candidateTokens) >= MIN_RELEVANCE_TOKEN_MATCHES ||
+    intersectionSize(senseTokens, candidateTokens) >= MIN_RELEVANCE_TOKEN_MATCHES;
 }
 
 function normalizeLicenseText(value: string): string {
@@ -553,6 +608,13 @@ function parseCandidate(
   if (photoUrl === null || sourceUrl === null) return null;
   const metadata = object(imageInfo.extmetadata);
   if (metadata === null) return null;
+  const categoriesField = metadataValue(metadata, "Categories", MAX_CATEGORIES_LENGTH);
+  if (
+    categoriesField?.truncated === true ||
+    (categoriesField !== null &&
+      isTwoDimensionalArtwork(categoriesField.value) &&
+      !targetsArtwork(request))
+  ) return null;
   const descriptionField = metadataValue(metadata, "ImageDescription", MAX_DESCRIPTION_LENGTH);
   const description = descriptionField?.value ?? "";
   if (
@@ -588,7 +650,7 @@ function buildRequestUrl(query: string): string {
     iiurlwidth: String(WIKIMEDIA_THUMB_WIDTH),
     iiextmetadatalanguage: "en",
     iiextmetadatafilter:
-      "Artist|Credit|ImageDescription|LicenseShortName|LicenseUrl|UsageTerms|Copyrighted|Restrictions",
+      "Artist|Credit|ImageDescription|Categories|LicenseShortName|LicenseUrl|UsageTerms|Copyrighted|Restrictions",
   };
   for (const [key, value] of Object.entries(fixedParameters)) url.searchParams.set(key, value);
   url.searchParams.set("gsrsearch", query);
