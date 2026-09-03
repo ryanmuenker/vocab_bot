@@ -263,7 +263,7 @@ export function validateVisualIntent(
     const competingCategories = categoriesIn(
       `${competingSense.partOfSpeech} ${competingSense.definition} ${competingSense.exampleSentence}`,
     );
-    if ([...competingCategories].some((competing) => competing !== category)) return null;
+    if (competingCategories.size > 0 && !competingCategories.has(category)) return null;
   }
 
   return {

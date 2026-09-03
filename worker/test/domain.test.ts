@@ -85,6 +85,34 @@ describe("visual enrichment policy", () => {
     });
   });
 
+  it("accepts related visual-style senses with incidental concrete markers", () => {
+    const senses: readonly SenseCard[] = [
+      {
+        partOfSpeech: "noun",
+        definition:
+          "A painting or drawing executed mainly in shades of gray to imitate sculpture or create a monochromatic effect.",
+        exampleSentence: "The museum displayed a delicate grisaille of classical figures.",
+      },
+      {
+        partOfSpeech: "noun",
+        definition:
+          "A decorative technique using monochrome tones, especially in mural, stained-glass, or architectural painting.",
+        exampleSentence:
+          "The chapel windows use grisaille to suggest stone tracery and sculpted relief.",
+      },
+    ];
+
+    expect(validateVisualIntent("grisaille", senses, {
+      sense_index: 0,
+      category: "visual style",
+      query: "grisaille painting",
+      description: "A monochromatic grisaille painting executed in shades of gray.",
+    })).toMatchObject({
+      senseIndex: 0,
+      category: VisualCategory.VISUAL_STYLE,
+    });
+  });
+
   it("rejects competing unrelated visual senses and ambiguity claims", () => {
     const craneSenses: readonly SenseCard[] = [
       {
