@@ -409,6 +409,8 @@ export class OpenCodeAdapter {
             headers: {
               Authorization: `Bearer ${this.config.apiKey}`,
               "Content-Type": "application/json",
+              "User-Agent": "hermes-vocab-worker/1.0",
+              "x-opencode-session": "hermes-vocab",
             },
             body: requestBody,
             signal: controller.signal,
