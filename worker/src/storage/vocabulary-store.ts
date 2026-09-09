@@ -1734,6 +1734,21 @@ export class VocabularyStore {
           return { status: FinalizeStatus.NO_ANSWER, transition: null, snapshot: null };
         }
 
+        if (row.session_mode === StudyMode.REVIEW) {
+          const session = oneOrNull(
+            this.sql.exec<StudySessionRow>(
+              `SELECT * FROM study_sessions
+               WHERE id = ? AND status IN ('active', 'interrupted')`,
+              row.session_id,
+            ),
+          );
+          // A delivered question can remain open across a local-day boundary.
+          // Refresh the queue before settling it so this response's progress
+          // and next-prompt due count include work that became due meanwhile.
+          if (session !== null) this.reconcileRollover(session, now);
+        }
+
+
         const before = scheduleFromRow(row);
         const isSameSessionRetry = row.retry_of_attempt_id !== null;
         const retryAgain = rating === "again" && isSameSessionRetry;

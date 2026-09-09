@@ -1211,6 +1211,33 @@ describe("VocabularyCompanion delivery gating", () => {
     expect(delivered[0]!.contentFingerprint).toMatch(/^[0-9a-f]{64}$/u);
   });
 
+  it("refreshes the due total when a review answer is rated after local-day rollover", async () => {
+    const io = transport();
+    const stub = companion("rated-after-rollover");
+    const snapshot = library(3);
+    await stub.importSnapshot({
+      ...snapshot,
+      cards: snapshot.cards.map((card) =>
+        card.entryId === 1 ? card : { ...card, buriedUntilLocalDate: "2026-07-23" },
+      ),
+    });
+
+    await stub.enqueueTelegramUpdate(message(1, "/review", "2026-07-23T04:00:00Z"));
+    await drain(stub);
+    expect(io.sent[0]).toContain("Review 1 of 1 · 1 due");
+
+    await stub.enqueueTelegramUpdate(message(2, "definition one", "2026-07-24T04:00:00Z"));
+    await drain(stub);
+    expect(io.sent[1]).toContain("Grade: Correct");
+
+    await stub.enqueueTelegramUpdate(message(3, "Easy", "2026-07-24T04:01:00Z"));
+    await drain(stub);
+
+    expect(io.sent).toHaveLength(3);
+    expect(io.sent[2]).toContain("Progress: 1 of 3 complete.");
+    expect(io.sent[2]).toContain("Review 2 of 3 · 2 due");
+  });
+
   it("adds an incorrect daily-review card once at the queue tail", async () => {
     const io = transport();
     const stub = companion("daily-review-tail-retry");
