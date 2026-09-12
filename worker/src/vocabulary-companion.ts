@@ -41,6 +41,7 @@ import {
 import type { StudyCommand, StudyCommandName } from "./domain/routing";
 import { parseSnapshot, readSnapshot, sha256Snapshot, summarizeSnapshot, writeSnapshot } from "./domain/snapshot";
 import type { SnapshotImport, SnapshotSummary, SnapshotV3 } from "./domain/snapshot";
+import { isTangibleVisualSense, validateVisualIntent } from "./domain/visual-enrichment";
 import {
   DefinitionStatus,
   EvaluationStatus,
@@ -49,11 +50,8 @@ import {
 } from "./integrations/opencode";
 import type { EvaluationResult } from "./integrations/opencode";
 import { splitTelegramMessage, TelegramAdapter } from "./integrations/telegram";
-import { WikimediaAdapter } from "./integrations/wikimedia";
-import type {
-  WikimediaLookupRequest,
-  WikimediaPhotoCandidate,
-} from "./integrations/wikimedia";
+import { ImageSearchAdapter } from "./integrations/image-search";
+import type { ImageLookupRequest, PhotoCandidate } from "./integrations/image-types";
 import {
   initializeSchema,
   migrateInboxPhotoEntry,
@@ -165,8 +163,8 @@ interface PhotoDeliveryRequest {
   readonly eventId: number;
   readonly entryId: number;
   readonly fileId: string | null;
-  readonly candidate: WikimediaPhotoCandidate | null;
-  readonly lookup: WikimediaLookupRequest;
+  readonly candidate: PhotoCandidate | null;
+  readonly lookup: ImageLookupRequest;
 }
 
 interface StudyPreparation {
@@ -207,7 +205,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
   private readonly store: VocabularyStore;
   private readonly provider: OpenCodeAdapter;
   private readonly telegram: TelegramAdapter;
-  private readonly wikimedia: WikimediaAdapter;
+  private readonly images: ImageSearchAdapter;
   private readonly reviewHour: number;
   private readonly timeZone: string;
 
@@ -226,7 +224,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
       botToken: env.TELEGRAM_BOT_TOKEN,
       chatId: env.TELEGRAM_ALLOWED_CHAT_ID,
     });
-    this.wikimedia = new WikimediaAdapter();
+    this.images = new ImageSearchAdapter(this.provider);
     const hour = Number(env.HERMES_REVIEW_HOUR);
     this.reviewHour =
       Number.isSafeInteger(hour) && hour >= 0 && hour <= 23 ? hour : DEFAULT_REVIEW_HOUR;
@@ -410,9 +408,9 @@ export class VocabularyCompanion extends DurableObject<Env> {
         );
         continue;
       }
-      let candidate: WikimediaPhotoCandidate | null;
+      let candidate: PhotoCandidate | null;
       try {
-        candidate = await this.wikimedia.findPhoto({
+        candidate = await this.images.findPhoto({
           displayText: entry.displayText,
           sense,
           intent: selected.visualIntent,
@@ -460,6 +458,96 @@ export class VocabularyCompanion extends DurableObject<Env> {
 
   async imageBackfillStatus(): Promise<ImageBackfillSummary> {
     return this.store.imageBackfillSummary();
+  }
+
+  /** Cursor advances across failures as well as successes; no entry can starve the pass. */
+  async refreshImages(input: { readonly afterId: number; readonly limit: number }) {
+    if (!Number.isSafeInteger(input.afterId) || input.afterId < 0 ||
+        !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 3) {
+      throw new RangeError("afterId must be nonnegative and limit must be 1 through 3");
+    }
+    const entries = this.store.imageRefreshEntries(input.afterId, input.limit + 1);
+    const results: { entryId: number; status: string }[] = [];
+    for (const entry of entries.slice(0, input.limit)) {
+      try {
+        const selected = await this.provider.selectVisual(entry);
+        if (selected.status === VisualSelectionStatus.NO_VISUAL) {
+          this.store.replaceEntryImage(entry.id, null);
+          results.push({ entryId: entry.id, status: "no_literal_image" });
+          continue;
+        }
+        if (selected.status !== VisualSelectionStatus.FOUND || selected.visualIntent === null) {
+          results.push({ entryId: entry.id, status: selected.status });
+          continue;
+        }
+        const sense = entry.senses[selected.visualIntent.senseIndex];
+        if (sense === undefined) {
+          results.push({ entryId: entry.id, status: "invalid_response" });
+          continue;
+        }
+        const candidate = await this.images.findPhoto({
+          displayText: entry.displayText, sense, intent: selected.visualIntent,
+        });
+        if (candidate === null) {
+          // Search/vision failures are not evidence that an existing image is wrong.
+          results.push({ entryId: entry.id, status: "unavailable_unchanged" });
+          continue;
+        }
+        this.store.replaceEntryImage(entry.id, {
+          senseId: sense.id, intent: selected.visualIntent, candidate,
+        });
+        results.push({ entryId: entry.id, status: "refreshed" });
+      } catch {
+        results.push({ entryId: entry.id, status: "provider_or_storage_error" });
+      }
+    }
+    return {
+      results,
+      nextAfterId: results.at(-1)?.entryId ?? input.afterId,
+      done: entries.length <= input.limit,
+    };
+  }
+
+  /** Reassess the stored meaning, not another sense that could excuse a bad image. */
+  async auditImages(input: { readonly afterId: number; readonly limit: number }) {
+    if (!Number.isSafeInteger(input.afterId) || input.afterId < 0 ||
+        !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 10) {
+      throw new RangeError("afterId must be nonnegative and limit must be 1 through 10");
+    }
+    const entries = this.store.imageAuditEntries(input.afterId, input.limit + 1);
+    const results: { entryId: number; status: string }[] = [];
+    for (const entry of entries.slice(0, input.limit)) {
+      const image = this.store.getEntryImage(entry.id);
+      const sense = entry.senses.find(sense => sense.id === image?.senseId);
+      if (image === null || sense === undefined) {
+        results.push({ entryId: entry.id, status: "missing_image_or_sense" });
+        continue;
+      }
+      if (!isTangibleVisualSense(sense)) {
+        this.store.replaceEntryImage(entry.id, null);
+        results.push({ entryId: entry.id, status: "removed_ineligible" });
+        continue;
+      }
+      try {
+        const selected = await this.provider.selectVisual({ ...entry, senses: [sense] });
+        if (selected.status === VisualSelectionStatus.NO_VISUAL) {
+          this.store.replaceEntryImage(entry.id, null);
+          results.push({ entryId: entry.id, status: "removed_ineligible" });
+        } else {
+          results.push({
+            entryId: entry.id,
+            status: selected.status === VisualSelectionStatus.FOUND ? "kept_tangible" : selected.status,
+          });
+        }
+      } catch {
+        results.push({ entryId: entry.id, status: "provider_error" });
+      }
+    }
+    return {
+      results,
+      nextAfterId: results.at(-1)?.entryId ?? input.afterId,
+      done: entries.length <= input.limit,
+    };
   }
 
   /**
@@ -1187,6 +1275,11 @@ export class VocabularyCompanion extends DurableObject<Env> {
       this.logOptionalPhotoFailure(event.id, "intent", "invalid");
       return null;
     }
+    // Old saved images must obey the current policy before a cached file ID can bypass lookup.
+    if (validateVisualIntent(entry.displayText, entry.senses, {
+      sense_index: senseIndex, category: image.category,
+      query: image.query, description: image.description,
+    }) === null) return null;
     const candidate =
       image.photoUrl === null && image.caption === null && image.sourceUrl === null
         ? null
@@ -1227,13 +1320,13 @@ export class VocabularyCompanion extends DurableObject<Env> {
     let fileId = request.fileId;
     if (candidate === null) {
       try {
-        candidate = await this.wikimedia.findPhoto(request.lookup);
+        candidate = await this.images.findPhoto(request.lookup);
       } catch {
-        this.logOptionalPhotoFailure(request.eventId, "wikimedia", "unavailable");
+        this.logOptionalPhotoFailure(request.eventId, "image_search", "unavailable");
         return;
       }
       if (candidate === null) {
-        this.logOptionalPhotoFailure(request.eventId, "wikimedia", "unavailable");
+        this.logOptionalPhotoFailure(request.eventId, "image_search", "unavailable");
         return;
       }
       this.store.saveEntryImageCandidate(request.entryId, candidate);
@@ -1272,7 +1365,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
     }
 
     // Telegram file IDs are durable but can become unusable. Fall back to the
-    // persisted Commons URL once, then replace the cached receipt on success.
+    // persisted source URL once, then replace the cached receipt on success.
     this.store.clearEntryImageReceipt(request.entryId);
     try {
       const receipt = await this.telegram.sendPhoto(candidate.photoUrl, candidate.caption);
@@ -1287,7 +1380,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
 
   private logOptionalPhotoFailure(
     eventId: number,
-    stage: "intent" | "lifecycle" | "wikimedia" | "telegram",
+    stage: "intent" | "lifecycle" | "image_search" | "telegram",
     kind: "invalid" | "rejected" | "unavailable",
   ): void {
     console.error(JSON.stringify({

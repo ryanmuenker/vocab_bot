@@ -562,6 +562,8 @@ describe("VocabularyStore selection", () => {
       for (let day = 22; day <= 31 && !seen.has(3); day += 1) {
         const now = new Date(`2026-07-${day}T10:00:00Z`);
         const started = store.startReview(now);
+        if (started.status === StudyStartStatus.EMPTY) continue;
+        expect(started.status).toBe(StudyStartStatus.STARTED);
         const cardId = started.snapshot!.queue[0]!.card.id;
         seen.add(cardId);
         if (cardId !== 3) answerCurrent(store, ReviewRating.GOOD, now);
@@ -608,6 +610,45 @@ describe("VocabularyStore selection", () => {
         CardDirection.REVERSE,
         CardDirection.REVERSE,
         CardDirection.REVERSE,
+      ]);
+    });
+  });
+
+  it("gives first reverse definitions priority over older words' additional definitions", async () => {
+    await runInDurableObject(stub(), (_instance, state) => {
+      const store = new VocabularyStore(state.storage, "UTC");
+      for (let index = 1; index <= 10; index += 1) {
+        store.captureEntry(
+          `multi-${index}`,
+          DIVERSE_CARDS,
+          new Date(`2026-06-${String(index).padStart(2, "0")}T00:00:00Z`),
+        );
+      }
+      const forwardDay = new Date("2026-07-01T10:00:00Z");
+      store.startReview(forwardDay);
+      for (let index = 0; index < 10; index += 1) {
+        answerCurrent(store, ReviewRating.GOOD, forwardDay);
+      }
+      const reverseDay = new Date("2026-07-02T10:00:00Z");
+      store.startTest(CardDirection.REVERSE, reverseDay);
+      for (let index = 0; index < 5; index += 1) {
+        answerCurrent(store, ReviewRating.GOOD, reverseDay);
+      }
+      Array.from(state.storage.sql.exec(
+        "UPDATE vocabulary_cards SET effective_due_at = ? WHERE state != 'new'",
+        "2026-08-01T00:00:00Z",
+      ));
+      const review = store.startReview(new Date("2026-07-09T10:00:00Z"));
+      expect(review.status).toBe(StudyStartStatus.STARTED);
+      expect(review.snapshot!.queue.map((item) => item.card.entryId)).toEqual([
+        6, 7, 8, 9, 10, 1, 2, 3, 4, 5,
+      ]);
+      expect(review.snapshot!.queue.every((item) => item.card.direction === CardDirection.REVERSE))
+        .toBe(true);
+      const rollover = store.startReview(new Date("2026-07-10T10:00:00Z"));
+      expect(rollover.status).toBe(StudyStartStatus.RESUMED);
+      expect(rollover.snapshot!.queue.map((item) => item.card.entryId)).toEqual([
+        6, 7, 8, 9, 10, 1, 2, 3, 4, 5,
       ]);
     });
   });
@@ -956,6 +997,64 @@ describe("VocabularyStore directional tests", () => {
       expect(
         started.snapshot!.queue.every((item) => item.card.state === "new"),
       ).toBe(true);
+    });
+  });
+
+  it("introduces reverse definitions breadth-first across successive test sessions", async () => {
+    await runInDurableObject(stub(), (_instance, state) => {
+      const store = new VocabularyStore(state.storage, "UTC");
+      for (let index = 1; index <= 10; index += 1) {
+        store.captureEntry(
+          `multi-${index}`,
+          DIVERSE_CARDS,
+          new Date(`2026-06-${String(index).padStart(2, "0")}T00:00:00Z`),
+        );
+      }
+      for (let batch = 0; batch < 6; batch += 1) {
+        const now = new Date(Date.UTC(2026, 6, 1 + batch * 7, 10));
+        const started = store.startTest(CardDirection.REVERSE, now);
+        expect(started.status).toBe(StudyStartStatus.STARTED);
+        expect(started.snapshot!.queue.map((item) => item.card.entryId)).toEqual(
+          batch % 2 === 0 ? [1, 2, 3, 4, 5] : [6, 7, 8, 9, 10],
+        );
+        for (let index = 0; index < 5; index += 1) {
+          expect(answerCurrent(store, ReviewRating.GOOD, now).result.status)
+            .toBe(FinalizeStatus.COMPLETED);
+        }
+      }
+      expect(store.startTest(CardDirection.REVERSE, new Date("2026-08-20T10:00:00Z")).status)
+        .toBe(StudyStartStatus.EMPTY);
+    });
+  });
+
+  it("spaces new reverse definitions by seven local days without delaying due reviews", async () => {
+    await runInDurableObject(stub(), (_instance, state) => {
+      const store = new VocabularyStore(state.storage, "Asia/Kuala_Lumpur");
+      for (let index = 1; index <= 5; index += 1) {
+        store.captureEntry(`multi-${index}`, DIVERSE_CARDS, new Date("2026-06-01T00:00:00Z"));
+      }
+      const firstDay = new Date("2026-07-20T16:30:00Z"); // July 21 locally.
+      const first = store.startTest(CardDirection.REVERSE, firstDay);
+      const firstCardIds = first.snapshot!.queue.map((item) => item.card.id);
+      for (let index = 0; index < 5; index += 1) {
+        answerCurrent(store, ReviewRating.GOOD, firstDay);
+      }
+      Array.from(state.storage.sql.exec(
+        "UPDATE vocabulary_cards SET effective_due_at = ? WHERE state != 'new'",
+        "2026-07-25T00:00:00Z",
+      ));
+      const reviewDay = new Date("2026-07-25T10:00:00Z");
+      const due = store.startReview(reviewDay);
+      expect(due.snapshot!.queue.map((item) => item.card.id)).toEqual(firstCardIds);
+      for (let index = 0; index < 5; index += 1) {
+        answerCurrent(store, ReviewRating.GOOD, reviewDay);
+      }
+      expect(store.startTest(CardDirection.REVERSE, new Date("2026-07-27T15:59:59Z")).status)
+        .toBe(StudyStartStatus.EMPTY);
+      const next = store.startTest(CardDirection.REVERSE, new Date("2026-07-27T16:00:00Z"));
+      expect(next.status).toBe(StudyStartStatus.STARTED);
+      expect(next.snapshot!.queue.map((item) => item.card.entryId)).toEqual([1, 2, 3, 4, 5]);
+      expect(next.snapshot!.queue.every((item) => !firstCardIds.includes(item.card.id))).toBe(true);
     });
   });
 

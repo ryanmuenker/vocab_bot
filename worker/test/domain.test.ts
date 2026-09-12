@@ -20,14 +20,9 @@ import {
   MAX_VISUAL_QUERY_LENGTH,
   decodeVisualIntent,
   encodeVisualIntent,
+  isTangibleVisualSense,
   validateVisualIntent,
 } from "../src/domain/visual-enrichment";
-
-const DORIC_SENSES: readonly SenseCard[] = [{
-  partOfSpeech: "adjective",
-  definition: "Relating to the ancient Greek architectural order with plain column capitals.",
-  exampleSentence: "The temple has a Doric colonnade.",
-}];
 
 const ASTER_SENSES: readonly SenseCard[] = [{
   partOfSpeech: "noun",
@@ -42,37 +37,6 @@ const OBJECT_SENSES: readonly SenseCard[] = [{
 }];
 
 describe("visual enrichment policy", () => {
-  it("fixes the initial eligible category boundary", () => {
-    expect(Object.values(VisualCategory)).toEqual([
-      "plant",
-      "animal",
-      "architecture",
-      "object",
-      "material",
-      "place",
-      "garment",
-      "food",
-      "vehicle",
-      "instrument",
-      "landform",
-      "visual style",
-    ]);
-  });
-
-  it("accepts a bounded Doric architectural intent grounded in one sense", () => {
-    expect(validateVisualIntent("Doric", DORIC_SENSES, {
-      sense_index: 0,
-      category: "architecture",
-      query: "Doric order columns",
-      description: "Plain capitals and fluted columns of the Doric architectural order.",
-    })).toEqual({
-      senseIndex: 0,
-      category: VisualCategory.ARCHITECTURE,
-      query: "Doric order columns",
-      description: "Plain capitals and fluted columns of the Doric architectural order.",
-    });
-  });
-
   it("accepts the dominant plant sense of aster", () => {
     expect(validateVisualIntent("aster", ASTER_SENSES, {
       sense_index: 0,
@@ -85,7 +49,7 @@ describe("visual enrichment policy", () => {
     });
   });
 
-  it("accepts related visual-style senses with incidental concrete markers", () => {
+  it("allows physical artwork but rejects style categories and technique senses", () => {
     const senses: readonly SenseCard[] = [
       {
         partOfSpeech: "noun",
@@ -102,18 +66,25 @@ describe("visual enrichment policy", () => {
       },
     ];
 
-    expect(validateVisualIntent("grisaille", senses, {
+    const candidate = {
       sense_index: 0,
-      category: "visual style",
+      category: "object",
       query: "grisaille painting",
       description: "A monochromatic grisaille painting executed in shades of gray.",
-    })).toMatchObject({
+    };
+    expect(validateVisualIntent("grisaille", senses, candidate)).toMatchObject({
       senseIndex: 0,
-      category: VisualCategory.VISUAL_STYLE,
+      category: VisualCategory.OBJECT,
     });
+    expect(validateVisualIntent("grisaille", senses, {
+      ...candidate, category: "visual style",
+    })).toBeNull();
+    expect(validateVisualIntent("grisaille", senses, {
+      ...candidate, sense_index: 1,
+    })).toBeNull();
   });
 
-  it("rejects competing unrelated visual senses and ambiguity claims", () => {
+  it("accepts a selected referent even when another sense depicts something unrelated", () => {
     const craneSenses: readonly SenseCard[] = [
       {
         partOfSpeech: "noun",
@@ -132,26 +103,14 @@ describe("visual enrichment policy", () => {
       query: "crane bird",
       description: "A tall crane bird standing in water.",
     };
-    expect(validateVisualIntent("crane", craneSenses, candidate)).toBeNull();
-    expect(validateVisualIntent("aster", ASTER_SENSES, {
-      ...candidate,
-      query: "ambiguous aster image",
-      description: "No dominant visual referent.",
-    })).toBeNull();
+    expect(validateVisualIntent("crane", craneSenses, candidate)).toMatchObject({
+      senseIndex: 0,
+      category: VisualCategory.ANIMAL,
+      query: "crane bird",
+    });
   });
 
-  it("keeps duplicity and every sensitive paraphimosis surface text-only", () => {
-    expect(validateVisualIntent("duplicity", [{
-      partOfSpeech: "noun",
-      definition: "Deceitful conduct or double-dealing.",
-      exampleSentence: "The scheme depended on duplicity.",
-    }], {
-      sense_index: 0,
-      category: "visual style",
-      query: "duplicity visual pattern",
-      description: "A visual pattern representing duplicity.",
-    })).toBeNull();
-
+  it("keeps medical, explicit, and graphic selected content text-only", () => {
     const neutralObjectSense = OBJECT_SENSES;
     expect(validateVisualIntent("paraphimosis", neutralObjectSense, {
       sense_index: 0,
@@ -197,103 +156,118 @@ describe("visual enrichment policy", () => {
     })).toBeNull();
   });
 
-  it("rejects every fixed text-only topic class", () => {
+  it("checks safety only within the selected sense and its proposed depiction", () => {
+    const senses: readonly SenseCard[] = [
+      {
+        partOfSpeech: "noun",
+        definition: "A shoot joined to another growing stem so that the two grow together.",
+        exampleSentence: "The graft produced fruit the following year.",
+      },
+      {
+        partOfSpeech: "noun",
+        definition: "Living tissue moved in a surgical procedure.",
+        exampleSentence: "The surgeon examined the graft.",
+      },
+    ];
     const visual = {
       sense_index: 0,
-      category: "object",
-      query: "carved object",
-      description: "A small carved object.",
+      category: "plant",
+      query: "grafted fruit tree",
+      description: "A joined shoot on a fruit tree illustrates the botanical sense of graft.",
     };
-    for (const topic of [
-      "anatomy",
-      "sexual",
-      "gore",
-      "injury",
-      "procedure",
-      "person",
-      "action",
-      "event",
-      "emotion",
-      "abstract",
-    ]) {
-      expect(validateVisualIntent(topic, OBJECT_SENSES, visual)).toBeNull();
-    }
+    expect(validateVisualIntent("graft", senses, visual)).toMatchObject({
+      senseIndex: 0,
+      category: VisualCategory.PLANT,
+    });
+    expect(validateVisualIntent("graft", senses, { ...visual, sense_index: 1 })).toBeNull();
+  });
+
+  it.each([
+    ["constituent", "noun", "A component or part of something."],
+    ["constituent", "noun", "An element forming a larger whole."],
+    ["sumptuous", "adjective", "Splendid and expensive-looking."],
+    ["impetuous", "adjective", "Acting quickly without thought."],
+    ["nudge", "verb", "To push someone or something gently."],
+    ["nudge", "noun", "The action of pushing someone or something gently."],
+    ["blacksmith", "noun", "A person whose occupation is forging objects from iron."],
+    ["procession", "noun", "An organized group of people moving together during an event."],
+    ["wealth", "noun", "An abundance of valuable possessions or money."],
+    ["ochre", "noun", "A yellowish-brown color."],
+  ])("rejects %s (%s) even when an object image is proposed", (term, partOfSpeech, definition) => {
+    const sense = { partOfSpeech, definition, exampleSentence: "An object was visible." };
+    expect(isTangibleVisualSense(sense)).toBe(false);
+    expect(validateVisualIntent(term, [sense], {
+      sense_index: 0,
+      category: "object",
+      query: "bicycle gear",
+      description: "A metal gear from a bicycle.",
+    })).toBeNull();
+  });
+
+  it.each([
+    ["gnomon", "noun", "The raised part of a sundial that casts a shadow.", "instrument"],
+    ["rotunda", "noun", "A circular room or building, often covered by a dome.", "architecture"],
+    ["sanicle", "noun", "A woodland plant with small flowers in compact heads.", "plant"],
+    ["armillary sphere", "noun phrase", "An astronomical instrument made of graduated rings.", "instrument"],
+    ["ochre", "noun", "An earthy pigment used to impart a yellowish-brown color.", "material"],
+    ["sextant", "noun", "An instrument for measuring angles between distant objects.", "instrument"],
+    ["retort", "noun", "A glass device used in a process of distillation.", "object"],
+  ])("allows the tangible %s sense without vetoing incidental uses", (term, partOfSpeech, definition, category) => {
+    const sense = {
+      partOfSpeech,
+      definition,
+      exampleSentence: "The worker used it during a ceremony and described its style.",
+    };
+    expect(isTangibleVisualSense(sense)).toBe(true);
+    expect(validateVisualIntent(term, [sense], {
+      sense_index: 0,
+      category,
+      query: term,
+      description: definition,
+    })).toMatchObject({ senseIndex: 0, query: term });
   });
 
   it("rejects malformed, unbounded, and search-operator metadata", () => {
     const valid = {
       sense_index: 0,
-      category: "architecture",
-      query: "Doric order columns",
-      description: "Doric architectural columns.",
+      category: "plant",
+      query: "aster flowering plant",
+      description: "Purple flowers on an aster plant.",
     };
-    expect(validateVisualIntent("Doric", DORIC_SENSES, { ...valid, extra: true })).toBeNull();
-    expect(validateVisualIntent("Doric", DORIC_SENSES, { ...valid, sense_index: [0, 1] })).toBeNull();
-    expect(validateVisualIntent("Doric", DORIC_SENSES, {
-      ...valid,
-      query: "incategory:Architecture Doric",
-    })).toBeNull();
-    expect(validateVisualIntent("Doric", DORIC_SENSES, {
-      ...valid,
-      query: "Doric OR Ionic",
-    })).toBeNull();
-    expect(validateVisualIntent("Doric", DORIC_SENSES, {
-      ...valid,
-      query: "Doric\ncolumns",
-    })).toBeNull();
-    expect(validateVisualIntent("Doric", [{
-      ...DORIC_SENSES[0]!,
-      definition: "Doric\u0000 architectural columns.",
+    expect(validateVisualIntent("aster", ASTER_SENSES, valid)).not.toBeNull();
+    for (const invalid of [
+      { ...valid, extra: true },
+      { ...valid, sense_index: [0, 1] },
+      { ...valid, query: "incategory:Plants aster" },
+      { ...valid, query: "aster OR daisy" },
+      { ...valid, query: "aster\nflowers" },
+      { ...valid, query: "a".repeat(MAX_VISUAL_QUERY_LENGTH + 1) },
+      { ...valid, description: "a".repeat(MAX_VISUAL_DESCRIPTION_LENGTH + 1) },
+    ]) {
+      expect(validateVisualIntent("aster", ASTER_SENSES, invalid)).toBeNull();
+    }
+    expect(validateVisualIntent("aster", [{
+      ...ASTER_SENSES[0]!,
+      definition: "A\u0000 flowering plant.",
     }], valid)).toBeNull();
-    expect(validateVisualIntent("Doric", DORIC_SENSES, {
-      ...valid,
-      query: "D".repeat(MAX_VISUAL_QUERY_LENGTH + 1),
-    })).toBeNull();
-    expect(validateVisualIntent("Doric", DORIC_SENSES, {
-      ...valid,
-      description: "D".repeat(MAX_VISUAL_DESCRIPTION_LENGTH + 1),
-    })).toBeNull();
   });
 
   it("round-trips transient intent through the domain-owned persisted representation", () => {
-    const intent = validateVisualIntent("Doric", DORIC_SENSES, {
+    const intent = validateVisualIntent("aster", ASTER_SENSES, {
       sense_index: 0,
-      category: "architecture",
-      query: "Doric order columns",
-      description: "Doric architectural columns.",
+      category: "plant",
+      query: "aster flowering plant",
+      description: "Purple flowers on an aster plant.",
     })!;
     const serialized = encodeVisualIntent(intent);
 
-    expect(decodeVisualIntent("Doric", DORIC_SENSES, serialized)).toEqual(intent);
-    expect(decodeVisualIntent("Doric", DORIC_SENSES, "{")).toBeNull();
+    expect(decodeVisualIntent("aster", ASTER_SENSES, serialized)).toEqual(intent);
+    expect(decodeVisualIntent("aster", ASTER_SENSES, "{")).toBeNull();
     expect(decodeVisualIntent(
-      "Doric",
-      DORIC_SENSES,
+      "aster",
+      ASTER_SENSES,
       JSON.stringify({ ...intent, extra: true }),
     )).toBeNull();
-  });
-
-  it("recognizes common plant and tower language for visual categories", () => {
-    expect(validateVisualIntent("fleabane", [{
-      partOfSpeech: "noun",
-      definition: "A perennial species with daisy-like blossoms.",
-      exampleSentence: "Fleabane grew beside the meadow.",
-    }], {
-      sense_index: 0,
-      category: "plant",
-      query: "fleabane perennial wildflower",
-      description: "A flowering fleabane plant.",
-    })).not.toBeNull();
-    expect(validateVisualIntent("campanile", [{
-      partOfSpeech: "noun",
-      definition: "A bell tower standing separately from a church building.",
-      exampleSentence: "The medieval campanile dominates the square.",
-    }], {
-      sense_index: 0,
-      category: "architecture",
-      query: "campanile bell tower",
-      description: "A freestanding campanile bell tower.",
-    })).not.toBeNull();
   });
 });
 

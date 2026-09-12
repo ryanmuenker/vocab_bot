@@ -29,6 +29,22 @@ describe("admin image backfill routes", () => {
       }),
     );
     expect(mutation.status).toBe(401);
+    const refresh = await exports.default.fetch(
+      new Request("https://example.test/admin/refresh-images", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ afterId: 0, limit: 1 }),
+      }),
+    );
+    expect(refresh.status).toBe(401);
+    const audit = await exports.default.fetch(
+      new Request("https://example.test/admin/audit-images", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ afterId: 0, limit: 1 }),
+      }),
+    );
+    expect(audit.status).toBe(401);
   });
 
   it("accepts only the exact backfill request body", async () => {
@@ -111,5 +127,39 @@ describe("admin image backfill routes", () => {
         status: expectedStatus,
       });
     }
+  });
+  it("validates refresh cursors and finishes an empty library", async () => {
+    for (const body of [
+      {}, { afterId: -1, limit: 1 }, { afterId: 0, limit: 4 },
+      { afterId: "0", limit: 1 }, { afterId: 1.5, limit: 1 },
+      { afterId: 0, limit: 1, force: true },
+    ]) {
+      const response = await exports.default.fetch(new Request("https://example.test/admin/refresh-images", {
+        method: "POST", headers: ADMIN_HEADERS, body: JSON.stringify(body),
+      }));
+      expect(response.status).toBe(400);
+    }
+    const response = await exports.default.fetch(new Request("https://example.test/admin/refresh-images", {
+      method: "POST", headers: ADMIN_HEADERS, body: JSON.stringify({ afterId: 0, limit: 1 }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ results: [], nextAfterId: 0, done: true });
+  });
+  it("validates audit cursors without exposing image mutation to malformed requests", async () => {
+    for (const body of [
+      {}, { afterId: -1, limit: 1 }, { afterId: 0, limit: 11 },
+      { afterId: "0", limit: 1 }, { afterId: 1.5, limit: 1 },
+      { afterId: 0, limit: 1, force: true },
+    ]) {
+      const response = await exports.default.fetch(new Request("https://example.test/admin/audit-images", {
+        method: "POST", headers: ADMIN_HEADERS, body: JSON.stringify(body),
+      }));
+      expect(response.status).toBe(400);
+    }
+    const response = await exports.default.fetch(new Request("https://example.test/admin/audit-images", {
+      method: "POST", headers: ADMIN_HEADERS, body: JSON.stringify({ afterId: 0, limit: 1 }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ results: [], nextAfterId: 0, done: true });
   });
 });

@@ -146,6 +146,8 @@ interface Transport {
   evaluation: { grade: string; feedback: string };
   definitionVisual: unknown;
   selectionVisual: unknown;
+  imageSelection: number | null;
+  openverseMode: "empty" | "success";
   definitionSenses: readonly {
     readonly part_of_speech: string;
     readonly definition: string;
@@ -162,7 +164,7 @@ interface Transport {
     | "timeout";
 }
 
-/** Stub model, Commons, and Telegram endpoints while recording delivery order. */
+/** Stub model, image catalogues, and Telegram while recording delivery order. */
 function transport(): Transport {
   const sent: string[] = [];
   const textAttempts: string[] = [];
@@ -206,6 +208,8 @@ function transport(): Transport {
     evaluation: { grade: "correct", feedback: "Accurate." },
     definitionVisual: undefined,
     selectionVisual: null,
+    imageSelection: 0,
+    openverseMode: "empty",
     definitionSenses: null,
     wikimediaMode: "empty",
     telegramPhotoMode: "success",
@@ -218,10 +222,12 @@ function transport(): Transport {
         modelCalls += 1;
         if (state.modelStatus !== 200) return jsonResponse({}, state.modelStatus);
         const body = JSON.parse(init!.body as string) as {
-          instructions?: string;
-          messages?: { content: string }[];
+          input?: unknown;
+          messages?: { content: unknown }[];
         };
-        const systemPrompt = body.instructions ?? body.messages?.[0]?.content ?? "";
+        const userContent = body.input ?? body.messages?.[1]?.content;
+        const imageRequest = Array.isArray(userContent);
+        const user = typeof userContent === "string" ? JSON.parse(userContent) as Record<string, unknown> : {};
         const senses = state.definitionSenses ?? [{
           part_of_speech: "noun",
           definition: state.definitionVisual === undefined
@@ -231,14 +237,15 @@ function transport(): Transport {
             ? "The street was quiet."
             : "The object stood beside the street.",
         }];
-        const content = systemPrompt.includes("dictionary")
+        const content = imageRequest ? JSON.stringify({ index: state.imageSelection })
+          : !Object.hasOwn(user, "senses")
           ? JSON.stringify({
               senses,
               ...(state.definitionVisual === undefined
                 ? {}
                 : { visual: state.definitionVisual }),
             })
-          : systemPrompt.includes("select one safe, durable visual association")
+          : !Object.hasOwn(user, "answer_text")
             ? JSON.stringify({ visual: state.selectionVisual })
             : JSON.stringify(state.evaluation);
         return url.includes("/responses")
@@ -294,6 +301,22 @@ function transport(): Transport {
             }],
           },
         });
+      }
+      if (url.startsWith("https://api.openverse.org/")) {
+        return jsonResponse({ results: state.openverseMode === "empty" ? [] : [{
+          id: "3b6d770b-675b-40ca-8535-ba9c084bbb11",
+          title: "Street object",
+          creator: "Jane Smith",
+          source: "flickr",
+          foreign_landing_url: "https://www.flickr.com/photos/example/123",
+          license: "by",
+          license_version: "4.0",
+          license_url: "https://creativecommons.org/licenses/by/4.0/",
+          mature: false,
+          width: 1024,
+          height: 768,
+          tags: [{ name: "street" }],
+        }] });
       }
       const body = JSON.parse(init!.body as string) as {
         text?: string;
@@ -798,7 +821,6 @@ describe("VocabularyCompanion optional photo delivery", () => {
       },
     });
 
-    expect(io.modelCalls()).toBe(1);
     expect(io.wikimediaCalls()).toBe(1);
     expect(io.sent).toHaveLength(0);
     expect(io.photoCalls()).toBe(0);
@@ -887,12 +909,12 @@ describe("VocabularyCompanion optional photo delivery", () => {
           "SELECT status, attempt_count FROM inbox_events WHERE dedupe_key = 'telegram:1'",
         ).one()
       )).toEqual({ status: "completed", attempt_count: 0 });
-      expect(log).toHaveBeenCalledWith(JSON.stringify({
+      await vi.waitFor(() => expect(log).toHaveBeenCalledWith(JSON.stringify({
         event: "optional_photo_failed",
         eventId: 1,
-        stage: "wikimedia",
+        stage: "image_search",
         kind: "unavailable",
-      }));
+      })));
       expect(log.mock.calls.flat().join(" ")).not.toMatch(
         /Street|street object|wikimedia\.org\/wiki|creativecommons/u,
       );
@@ -954,18 +976,19 @@ describe("VocabularyCompanion optional photo delivery", () => {
     const io = transport();
     io.definitionVisual = PROVIDER_VISUAL;
     io.wikimediaMode = "malformed";
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const stub = companion("photo-crash-boundary");
 
     await stub.enqueueTelegramUpdate(message(1, "Street"));
     await drain(stub);
-    expect(io.wikimediaCalls()).toBe(1);
+    await vi.waitFor(() => expect(log).toHaveBeenCalled());
+    const lookupCalls = io.wikimediaCalls();
     await evictDurableObject(stub);
 
     expect(await stub.enqueueTelegramUpdate(message(1, "Street"))).toBe("duplicate");
     await stub.enqueueTelegramUpdate(message(2, "STREET"));
     await drain(stub);
-    expect(io.wikimediaCalls()).toBe(1);
+    expect(io.wikimediaCalls()).toBe(lookupCalls);
     expect(io.photoCalls()).toBe(0);
   });
 
@@ -984,6 +1007,151 @@ describe("VocabularyCompanion optional photo delivery", () => {
     expect(io.sent).toHaveLength(1);
     expect(io.photoCalls()).toBe(1);
     expect(io.photos).toHaveLength(0);
+  });
+
+  it("captures and persists an Openverse image when Commons has no picture", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.openverseMode = "success";
+    const stub = companion("photo-independent-catalogue");
+    await stub.enqueueTelegramUpdate(message(1, "Street"));
+    await drain(stub);
+    await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+    expect(io.sequence.indexOf("text")).toBeLessThan(io.sequence.indexOf("photo"));
+    expect(io.photos[0]!.photo).toContain("https://api.openverse.org/v1/images/");
+    expect(io.photos[0]!.caption).toContain("flickr (via Openverse)");
+    const exported = await stub.exportSnapshot();
+    expect(exported?.vocabularyEntryImages[0]?.sourceUrl).toBe("https://www.flickr.com/photos/example/123");
+    expect(await stub.summary()).toMatchObject({ entries: 1, pendingInbox: 0, failedInbox: 0 });
+  });
+
+  it("keeps the saved definition without a photo when the literal image check rejects every candidate", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "success";
+    io.openverseMode = "success";
+    io.imageSelection = null;
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stub = companion("photo-no-literal-candidate");
+    await stub.enqueueTelegramUpdate(message(1, "Street"));
+    await drain(stub);
+    await vi.waitFor(() => expect(log).toHaveBeenCalled());
+    expect(io.photos).toEqual([]);
+    expect(io.sent).toHaveLength(1);
+    expect(await stub.summary()).toMatchObject({ entries: 1, pendingInbox: 0, failedInbox: 0 });
+    expect((await stub.exportSnapshot())?.vocabularyEntryImages[0]?.photoUrl).toBeNull();
+  });
+
+  it("refreshes existing and missing images across cursor pages without touching study data or sending messages", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "success";
+    const stub = companion("refresh-library-images");
+    await stub.enqueueTelegramUpdate(message(1, "Street"));
+    await drain(stub);
+    await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+    io.definitionVisual = undefined;
+    await stub.enqueueTelegramUpdate(message(2, "Avenue"));
+    await drain(stub);
+    const before = (await stub.exportSnapshot())!;
+    const sentBefore = [...io.sent];
+    const photosBefore = [...io.photos];
+    io.selectionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "empty";
+    io.openverseMode = "success";
+    const first = await stub.refreshImages({ afterId: 0, limit: 1 });
+    expect(first).toEqual({
+      results: [{ entryId: before.entries[0]!.id, status: "refreshed" }],
+      nextAfterId: before.entries[0]!.id, done: false,
+    });
+    const second = await stub.refreshImages({ afterId: first.nextAfterId, limit: 1 });
+    expect(second.done).toBe(true);
+    expect(second.results).toEqual([{ entryId: before.entries[1]!.id, status: "refreshed" }]);
+    const after = (await stub.exportSnapshot())!;
+    expect(after.vocabularyEntryImages.map(image => image.sourceUrl)).toEqual([
+      "https://www.flickr.com/photos/example/123", "https://www.flickr.com/photos/example/123",
+    ]);
+    expect(after.vocabularyEntryImages.every(image => image.telegramFileId === null)).toBe(true);
+    const { vocabularyEntryImages: _oldImages, imageBackfillAttempts: _oldAttempts, ...oldStudy } = before;
+    const { vocabularyEntryImages: _newImages, imageBackfillAttempts: _newAttempts, ...newStudy } = after;
+    expect(newStudy).toEqual(oldStudy);
+    expect(io.sent).toEqual(sentBefore);
+    expect(io.photos).toEqual(photosBefore);
+  });
+
+  it("preserves an existing image on provider failure but removes it on an explicit no-literal-image decision", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "success";
+    const stub = companion("refresh-no-literal-image");
+    await stub.enqueueTelegramUpdate(message(1, "Street"));
+    await drain(stub);
+    await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+    const before = (await stub.exportSnapshot())!;
+    io.modelStatus = 400;
+    const failed = await stub.refreshImages({ afterId: 0, limit: 1 });
+    expect(failed.results[0]?.status).toBe("provider_error");
+    expect(failed.done).toBe(true);
+    expect((await stub.exportSnapshot())?.vocabularyEntryImages).toEqual(before.vocabularyEntryImages);
+    io.modelStatus = 200;
+    io.selectionVisual = null;
+    expect((await stub.refreshImages({ afterId: 0, limit: 1 })).results[0]?.status).toBe("no_literal_image");
+    const after = (await stub.exportSnapshot())!;
+    expect(after.vocabularyEntryImages).toEqual([]);
+    expect(after.cards).toEqual(before.cards);
+    expect(after.imageBackfillAttempts[0]?.status).toBe("no_visual");
+  });
+
+  it("removes legacy generic-concept pictures and never sends them through cached study delivery", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "success";
+    const stub = companion("tangible-legacy-generic-image");
+    await stub.enqueueTelegramUpdate(message(1, "Constituent"));
+    await drain(stub);
+    await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE vocabulary_senses SET definition = ?",
+        "A component or part of something.",
+      );
+    });
+    await stub.enqueueTelegramUpdate(message(2, "/review", "2030-07-23T04:01:00Z"));
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(3, "A part of a whole", "2030-07-23T04:02:00Z"));
+    await drain(stub);
+    expect(io.photos).toHaveLength(1);
+    const before = (await stub.exportSnapshot())!;
+    const result = await stub.auditImages({ afterId: 0, limit: 1 });
+    expect(result.results).toEqual([{ entryId: before.entries[0]!.id, status: "removed_ineligible" }]);
+    const after = (await stub.exportSnapshot())!;
+    expect(after.vocabularyEntryImages).toEqual([]);
+    expect(after.entries).toEqual(before.entries);
+    expect(after.senses).toEqual(before.senses);
+    expect(after.cards).toEqual(before.cards);
+    expect(after.reviewAttempts).toEqual(before.reviewAttempts);
+    expect(io.photos).toHaveLength(1);
+  });
+
+  it("audits the saved sense, preserves tangible images, and leaves provider failures untouched", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "success";
+    const stub = companion("tangible-audit-safe-image");
+    await stub.enqueueTelegramUpdate(message(1, "Teapot"));
+    await drain(stub);
+    await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+    const before = (await stub.exportSnapshot())!;
+    io.selectionVisual = PROVIDER_VISUAL;
+    expect((await stub.auditImages({ afterId: 0, limit: 1 })).results[0]?.status).toBe("kept_tangible");
+    expect((await stub.exportSnapshot())?.vocabularyEntryImages).toEqual(before.vocabularyEntryImages);
+    io.modelStatus = 400;
+    expect((await stub.auditImages({ afterId: 0, limit: 1 })).results[0]?.status).toBe("provider_error");
+    expect((await stub.exportSnapshot())?.vocabularyEntryImages).toEqual(before.vocabularyEntryImages);
+    io.modelStatus = 200;
+    io.selectionVisual = null;
+    expect((await stub.auditImages({ afterId: 0, limit: 1 })).results[0]?.status).toBe("removed_ineligible");
+    expect((await stub.exportSnapshot())?.vocabularyEntryImages).toEqual([]);
   });
 });
 

@@ -251,13 +251,14 @@ export function formatDirectionalTotals(
 
 export const TELEGRAM_PHOTO_CAPTION_LIMIT = 1024;
 
-export interface WikimediaCaptionInput {
+export interface PhotoCaptionInput {
   readonly imageDescription: string;
   readonly creator: string | null;
   readonly credit: string | null;
   readonly licenseName: string;
   readonly licenseUrl: string | null;
   readonly sourceUrl: string;
+  readonly sourceName: string;
 }
 
 function codePointLength(value: string): number {
@@ -269,11 +270,12 @@ function codePointLength(value: string): number {
  * Builds a Telegram photo caption without truncating association or attribution.
  * Only the optional image prose may be shortened to fit Telegram's hard limit.
  */
-export function formatWikimediaCaption(input: WikimediaCaptionInput): string | null {
+export function formatPhotoCaption(input: PhotoCaptionInput): string | null {
   if (
     input.imageDescription.length === 0 ||
     input.licenseName.length === 0 ||
     input.sourceUrl.length === 0 ||
+    input.sourceName.length === 0 ||
     (input.licenseUrl !== null && input.licenseUrl.length === 0)
   ) {
     return null;
@@ -290,7 +292,7 @@ export function formatWikimediaCaption(input: WikimediaCaptionInput): string | n
     input.licenseUrl === null
       ? `License: ${input.licenseName}`
       : `License: ${input.licenseName} — ${input.licenseUrl}`,
-    `Source: Wikimedia Commons — ${input.sourceUrl}`,
+    `Source: ${input.sourceName} — ${input.sourceUrl}`,
   );
 
   const mandatory = attribution.join("\n");

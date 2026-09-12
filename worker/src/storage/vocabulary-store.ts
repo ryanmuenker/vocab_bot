@@ -63,6 +63,8 @@ const DAILY_INTRODUCTION_LIMIT = 10;
 const DAILY_UNTOUCHED_ENTRY_LIMIT = 7;
 /** Preferred share reserved for unseen cards of entries with review history. */
 const DAILY_SIBLING_CARD_LIMIT = 3;
+/** Additional reverse definitions wait this many local days after the previous introduction. */
+const REVERSE_INTRODUCTION_GAP_DAYS = 7;
 /** A directional test always runs exactly five cards from five distinct entries. */
 export const TEST_REQUIRED_CARDS = 5;
 /** Temporary retirement offset used before rollover compacts queue positions. */
@@ -495,6 +497,11 @@ function byKey<T>(left: readonly [readonly number[], T], right: readonly [readon
   return 0;
 }
 
+interface ReverseIntroductionProgress {
+  count: number;
+  nextLocalDate: string;
+}
+
 interface SelectOptions {
   readonly maximumCount?: number;
   readonly includeSeenNonDue?: boolean;
@@ -503,6 +510,7 @@ interface SelectOptions {
   readonly onlyUnseen?: boolean;
   readonly excludedIds?: ReadonlySet<number>;
   readonly excludedEntryIds?: ReadonlySet<number>;
+  readonly reverseIntroductions?: ReadonlyMap<number, ReverseIntroductionProgress>;
 }
 
 interface DeliveryRecord {
@@ -609,6 +617,43 @@ export class VocabularyStore {
       ),
     );
     return row === null ? null : entryImageFromRow(row);
+  }
+
+  imageRefreshEntries(afterId: number, limit: number): VocabularyEntry[] {
+    return all(this.sql.exec<EntryRow>(
+      "SELECT * FROM vocabulary_entries WHERE id > ? ORDER BY id LIMIT ?",
+      afterId, limit,
+    )).map((row) => this.entryFromRow(row));
+  }
+
+  imageAuditEntries(afterId: number, limit: number): VocabularyEntry[] {
+    return all(this.sql.exec<EntryRow>(
+      `SELECT e.* FROM vocabulary_entries e
+       JOIN vocabulary_entry_images i ON i.entry_id = e.id
+       WHERE e.id > ? ORDER BY e.id LIMIT ?`,
+      afterId, limit,
+    )).map((row) => this.entryFromRow(row));
+  }
+
+  /** Commit a complete replacement, never a half-written intent or stale file ID. */
+  replaceEntryImage(
+    entryId: number,
+    replacement: { senseId: number; intent: VisualIntent; candidate: EntryImageCandidate } | null,
+  ): void {
+    this.storage.transactionSync(() => {
+      all(this.sql.exec("DELETE FROM vocabulary_entry_images WHERE entry_id = ?", entryId));
+      all(this.sql.exec("DELETE FROM image_backfill_attempts WHERE entry_id = ?", entryId));
+      if (replacement === null) {
+        this.recordImageBackfillAttempt(entryId, ImageBackfillStatus.NO_VISUAL, null);
+        return;
+      }
+      this.saveEntryImageIntent(
+        entryId, replacement.senseId, replacement.intent, EntryImageOrigin.BACKFILL,
+      );
+      if (!this.saveEntryImageCandidate(entryId, replacement.candidate)) {
+        throw new Error("image replacement did not persist");
+      }
+    });
   }
 
   saveEntryImageIntent(
@@ -2033,12 +2078,48 @@ export class VocabularyStore {
     return localMidnightUtc(addLocalDays(localDate(now, this.timeZone), 1), this.timeZone);
   }
 
+  private reverseIntroductionProgress(): ReadonlyMap<number, ReverseIntroductionProgress> {
+    const progress = new Map<number, ReverseIntroductionProgress>();
+    const introduced = this.sql.exec<{
+      entry_id: number;
+      introduced_local_date: string | null;
+      first_review_at: string;
+    }>(
+      `SELECT c.entry_id, c.introduced_local_date,
+              COALESCE(MIN(a.reviewed_at), c.last_review_at, c.created_at) AS first_review_at
+       FROM vocabulary_cards c
+       LEFT JOIN review_attempts a ON a.card_id = c.id
+       WHERE c.direction = 'reverse'
+       GROUP BY c.id
+       HAVING c.state != 'new' OR c.introduced_local_date IS NOT NULL OR COUNT(a.id) > 0`,
+    );
+    for (const row of introduced) {
+      // Count each committed sense once, not each retry. Actual first practice
+      // can be later than admission; later reviews never restart the gap.
+      const firstReviewDate = localDate(new Date(row.first_review_at), this.timeZone);
+      const introducedDate =
+        row.introduced_local_date !== null && row.introduced_local_date > firstReviewDate
+          ? row.introduced_local_date
+          : firstReviewDate;
+      const nextLocalDate = addLocalDays(introducedDate, REVERSE_INTRODUCTION_GAP_DAYS);
+      const entry = progress.get(row.entry_id);
+      if (entry === undefined) {
+        progress.set(row.entry_id, { count: 1, nextLocalDate });
+      } else {
+        entry.count += 1;
+        if (nextLocalDate > entry.nextLocalDate) entry.nextLocalDate = nextLocalDate;
+      }
+    }
+    return progress;
+  }
+
   /**
    * Due cards first, ordered by effective due then predicted recall then age;
    * optionally the weakest seen non-due cards; then a preferred 7/3 split
    * between untouched forward cards and unseen siblings of attempted entries.
    * Either introduction lane borrows capacity the other cannot use. Explicit
-   * unseen-only selection bypasses daily accounting and retains creation order.
+   * unseen-only selection bypasses daily accounting. New reverse definitions
+   * are breadth-first across entries and spaced by local introduction date.
    */
   private selectCards(now: Date, options: SelectOptions = {}): StudyCardSnapshot[] {
     const today = localDate(now, this.timeZone);
@@ -2102,6 +2183,10 @@ export class VocabularyStore {
               ),
             ).map(({ entry_id }) => entry_id),
           );
+    const reverseIntroductions =
+      options.direction === CardDirection.FORWARD
+        ? null
+        : options.reverseIntroductions ?? this.reverseIntroductionProgress();
 
     const due: [readonly number[], StudyCardSnapshot][] = [];
     const weak: [readonly number[], StudyCardSnapshot][] = [];
@@ -2113,8 +2198,12 @@ export class VocabularyStore {
       const card = cardSnapshot(row);
       if (card.state === CardScheduleState.NEW) {
         if (row.introduced_local_date === null) {
+          const reverseProgress = card.direction === CardDirection.REVERSE
+            ? reverseIntroductions?.get(card.entryId)
+            : undefined;
+          if (reverseProgress !== undefined && reverseProgress.nextLocalDate > today) continue;
           const candidate: [readonly number[], StudyCardSnapshot] = [
-            [card.createdAt.getTime(), card.id],
+            [reverseProgress?.count ?? 0, card.createdAt.getTime(), card.id],
             card,
           ];
           if (attemptedEntries === null) {
@@ -2301,9 +2390,11 @@ export class VocabularyStore {
     );
 
     let replacement: StudyCardSnapshot | null = null;
+    let replacementWasIntroduced = false;
     if (prompt !== null && prompt.status === StudyPromptStatus.PREPARED) {
       const retired = activeRows.find((row) => row.queue_id === prompt!.queue_item_id);
       replacement = retired === undefined ? null : cardSnapshot(retired);
+      replacementWasIntroduced = retired !== undefined && retired.introduced_local_date !== null;
       all(
         this.sql.exec(
           "UPDATE study_prompts SET status = 'cancelled' WHERE queue_item_id = ?",
@@ -2330,10 +2421,12 @@ export class VocabularyStore {
     const activeCardIds = new Set(activeRows.map((row) => row.id));
     const activeEntryIds = new Set(activeRows.map((row) => row.entry_id));
     if (replacement !== null) activeEntryIds.add(replacement.entryId);
+    const reverseIntroductions = this.reverseIntroductionProgress();
     const selected = this.selectCards(now, {
       excludedIds: activeCardIds,
       excludedEntryIds: activeEntryIds,
       distinctEntries: true,
+      reverseIntroductions,
     });
     if (replacement !== null && !selected.some((card) => card.id === replacement!.id)) {
       selected.push(replacement);
@@ -2346,7 +2439,11 @@ export class VocabularyStore {
       if (row.queue_id === pinnedQueueId) continue;
       const placement: Placement = { queueId: row.queue_id };
       if (row.state === CardScheduleState.NEW) {
-        newItems.push([[new Date(row.created_at).getTime(), row.id], placement]);
+        const reverseDepth = row.direction === CardDirection.REVERSE
+          ? (reverseIntroductions.get(row.entry_id)?.count ?? 0) -
+            (row.introduced_local_date === null ? 0 : 1)
+          : 0;
+        newItems.push([[reverseDepth, new Date(row.created_at).getTime(), row.id], placement]);
       } else {
         dueItems.push([
           [
@@ -2361,7 +2458,11 @@ export class VocabularyStore {
     for (const card of selected) {
       const placement: Placement = { card };
       if (card.state === CardScheduleState.NEW) {
-        newItems.push([[card.createdAt.getTime(), card.id], placement]);
+        const reverseDepth = card.direction === CardDirection.REVERSE
+          ? (reverseIntroductions.get(card.entryId)?.count ?? 0) -
+            (card.id === replacement?.id && replacementWasIntroduced ? 1 : 0)
+          : 0;
+        newItems.push([[reverseDepth, card.createdAt.getTime(), card.id], placement]);
       } else {
         dueItems.push([
           [card.effectiveDue.getTime(), card.createdAt.getTime(), card.id],

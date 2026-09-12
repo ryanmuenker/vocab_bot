@@ -6,14 +6,34 @@ holding the SQLite study state, and a cron alarm that acts as the review ticker.
 
 It implements the production **v5 model**: embedded FSRS-6 scheduling, one
 forward and up to three diverse reverse cards per entry, `/review`'s 10-card
-per-local-day introduction quota with practiced-sense coverage first,
-unseen-only directional tests, sibling burial, repeatable tail retries,
-conservative Wikimedia images for newly saved visual vocabulary, and `/review`,
+per-local-day introduction quota favoring untouched words,
+breadth-first reverse introductions, unseen-only directional tests, sibling burial, repeatable tail retries,
+literal, model-screened images for newly saved visual vocabulary, and `/review`,
 `/test forward|reverse`, `/endstudy`, `/pause`, and `/unpause`. Every definition
 remains stored; startup and snapshot import remove only surplus reverse cards
 that have never been queued or reviewed.
 
 The Worker implementation under `worker/src/` is the production source of truth. User-visible fixes must land here first and be covered under `worker/test/`. Python is secondary migration/reference code; update it only when snapshot compatibility, offline tooling, or deliberately maintained parity requires it.
+
+## Reverse definition introduction
+
+The three diverse reverse definitions are retained, but introduced breadth-first:
+eligible words with no introduced reverse definition come before words with one,
+which come before words with two. Creation order breaks ties. This applies to
+daily review's unseen sibling lane and to `/test reverse`; rollover preserves
+the same ordering for new cards.
+
+An additional reverse definition waits at least seven local-calendar days after
+the previous definition's admission or first review, whichever was later.
+Repeated reviews and retries do not restart this gap or count as extra senses.
+Already queued work and in-flight prompts remain committed; existing due reviews
+and FSRS intervals are not deferred or rewritten.
+
+Daily review still admits at most ten unseen entries per local day, preferring
+seven untouched words and three unseen cards from previously practiced words.
+Either lane borrows unused capacity from the other. Explicit directional tests
+bypass this daily quota but still require five eligible distinct words; reverse
+tests respect the introduction gap. Forward tests are unchanged.
 
 ## Delivery safety
 
@@ -26,21 +46,72 @@ safety property is the same as the Hermes path:
 3. a failed send records a `failed` attempt and leaves the prompt `prepared`, so
    it stays retryable and can never consume the next message you type.
 
-Newly saved entries may receive one separate Wikimedia Commons photo after the
-complete definition text. Eligibility is deliberately narrow: one dominant
-visual sense in an allowed concrete category, with medical/anatomy, sexual,
-gore, injury, procedure, abstract, action, event, emotion, and social-role
-topics kept text-only. Commons candidates must match that sense, use an accepted
-reusable license, and provide complete attribution. Wikimedia has no SafeSearch;
-this is conservative metadata screening, not pixel moderation, so rare
-mislabeled or vandalized-file risk remains.
+Newly saved entries may receive one separate image after the complete definition
+text. Images are only for noun senses naming identifiable physical, tangible
+referents: objects, plants, animals, buildings, materials, and physical places.
+Generic relations such as “constituent” are not eligible merely because a bicycle
+part can illustrate them. Adjectives, verbs, qualities, actions, events, processes,
+people/social roles, pure hues, and visual techniques remain text-only. Physical
+pigment and actual artwork can qualify as material or object senses. No metaphors,
+mnemonic objects, symbolic scenes, or arbitrary physical examples are substituted.
+Unrelated senses do not veto a clearly selected eligible noun sense. Medical/
+anatomical, sexual, gore, injury, and medical-procedure imagery remains excluded.
+These restrictions apply only to optional image metadata, not dictionary coverage.
+Valid words still receive their full nonempty sense list, including neutral
+definitions of abstract, derogatory, sexual, and medical meanings, with
+`visual: null` when no image is eligible. Empty definition lists remain invalid.
+
+The Worker searches Commons and [Openverse](https://api.openverse.org/v1/) together,
+including independent collections such as Flickr. It first searches a concise
+literal phrase (which may use a common or scientific name), then the entry itself
+if no candidate is approved. Each source returns at most eight candidates; up to
+eight distinct candidates per round are interleaved for comparison by the
+configured OpenCode model using their actual images, not just keyword matches.
+The judge favors the visible defining feature and useful context—for example, a
+rotunda's round room geometry rather than a cropped ceiling—and may reject all.
+This adds up to two image-selection model calls per uncached lookup.
+
+Sources require accepted reusable licenses and complete attribution. Openverse
+accepts CC BY, CC BY-SA, CC0, and Public Domain Mark works, excludes flagged mature
+content, and serves media through its fixed image proxy. Both sources reject
+tiny images and extreme aspect ratios. Metadata screening and model judgment
+reduce mismatches but cannot guarantee correctness or eliminate mislabeled-file
+risk.
 
 Image enrichment is optional and at-most-once. The text inbox event completes
-before a bounded background Commons lookup and Telegram `sendPhoto` attempt.
-Lookup timeout, missing metadata, wrong-sense results, photo rejection, or a
-restart silently omits the image. None can retry or alter the definition, card
+before bounded background catalogue searches, image selection, and a Telegram
+`sendPhoto` attempt. Lookup/model failure, missing metadata, wrong-sense results,
+photo rejection, or a restart silently omits the image. None can retry or alter the definition, card
 state, inbox result, or later definition delivery. Already-saved requests never
 look up or resend an image.
+
+Approved images and Telegram file IDs are persisted and reused after study
+answers. Persisted-image delivery revalidates the stored selected sense and
+intent against the current policy before using a cached file ID. Existing
+stored images are not automatically replaced. The authenticated
+`/admin/backfill-images` route uses the same search and selection pipeline for
+entries eligible for backfill; it does not send Telegram messages.
+
+For a complete reassessment, `POST /admin/refresh-images` with
+`{"afterId":0,"limit":1}` (limit 1–3). Continue from the returned `nextAfterId`
+until `done` is true. This visits every entry, including existing images and
+incomplete image records, and does not send Telegram messages. Each approved
+replacement is committed atomically with its selected sense and attribution;
+old Telegram file IDs are cleared. An explicit no-literal-depiction decision
+removes the old image. Provider errors or unsuccessful searches leave existing
+images untouched and are reported per entry; the cursor still advances so a
+failure cannot starve later entries. Preserve an authenticated `/admin/export`
+before the pass and compare a fresh export afterward; this operation changes
+only image records and image-backfill attempts, not study history or schedules.
+
+To prune images after a policy change without replacing good pictures,
+`POST /admin/audit-images` with `{"afterId":0,"limit":1}` (limit 1–10).
+Follow `nextAfterId` until `done`. Only existing image records are visited.
+The deterministic tangible-noun gate rejects clearly ineligible meanings, then
+the model assesses the stored selected sense alone; another physical sense
+cannot excuse a picture attached to an abstract meaning. Ineligible images and
+cached Telegram file IDs are removed atomically. Eligible pictures stay intact;
+provider failures are reported and left untouched. This sends no Telegram messages.
 
 ## Telegram commands
 
@@ -67,10 +138,14 @@ Non-secret values live in `wrangler.jsonc` under `vars`: `OPENCODE_BASE_URL`,
 `OPENCODE_MODEL`, `HERMES_TIMEZONE`, and `HERMES_REVIEW_HOUR` (the local hour
 before which the ticker stays silent unless an older overdue backlog exists).
 
-Wikimedia lookup uses the public Commons Action API and needs no key or secret.
-Requests identify `HermesVocabularyCompanion/1.0` through `Api-User-Agent`,
-send only the generated sense-grounded search phrase, and never include
-Telegram chat/user identifiers or inbound message envelopes.
+Commons and Openverse use public APIs without additional keys. Openverse anonymous
+requests are rate-limited; failure leaves Commons available. Requests identify
+`HermesVocabularyCompanion/1.0` through `User-Agent` and send only the literal search
+phrase, never Telegram chat/user identifiers or inbound message envelopes.
+Image selection uses the existing `OPENCODE_API_KEY` and requires the configured
+model to support image input through its Responses or chat-completions API.
+Selected sense text and candidate images are sent to that model. An unsupported
+model or rejected image input results in no image, not an unreviewed fallback.
 
 Secrets, set with `wrangler secret put <NAME>`:
 

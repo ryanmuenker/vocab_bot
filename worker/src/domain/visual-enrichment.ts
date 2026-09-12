@@ -17,22 +17,9 @@ const ALLOWED_VISUAL_CATEGORIES: Record<string, VisualCategory> = {
   [VisualCategory.VEHICLE]: VisualCategory.VEHICLE,
   [VisualCategory.INSTRUMENT]: VisualCategory.INSTRUMENT,
   [VisualCategory.LANDFORM]: VisualCategory.LANDFORM,
-  [VisualCategory.VISUAL_STYLE]: VisualCategory.VISUAL_STYLE,
 };
 
-type BlockedClass =
-  | "medical/anatomy"
-  | "sexual"
-  | "gore"
-  | "injury"
-  | "procedure"
-  | "person/social-role"
-  | "action"
-  | "event"
-  | "emotion"
-  | "abstract";
-
-const BLOCKED_CLASS_MARKERS: Record<BlockedClass, readonly string[]> = {
+const BLOCKED_CLASS_MARKERS = {
   "medical/anatomy": [
     "paraphimosis", "medical", "medicine", "disease", "disorder", "syndrome",
     "anatomy", "anatomical", "pathology", "pathological", "diagnosis", "symptom",
@@ -54,99 +41,51 @@ const BLOCKED_CLASS_MARKERS: Record<BlockedClass, readonly string[]> = {
     "fractured", "bleeding",
   ],
   procedure: [
-    "procedure", "surgery", "surgical", "incision", "excision", "amputation",
-  ],
-  "person/social-role": [
-    "person", "people", "human", "social role", "occupation", "profession", "worker",
-    "employee", "leader", "official", "politician", "soldier", "teacher", "doctor", "nurse",
-  ],
-  action: ["action", "activity", "act of", "process of", "movement of", "doing"],
-  event: ["event", "occurrence", "incident", "ceremony", "festival", "battle", "war"],
-  emotion: [
-    "emotion", "feeling", "mood", "affection", "anger", "sadness", "joy", "fear",
-  ],
-  abstract: [
-    "duplicity", "abstract", "concept", "idea", "principle", "quality of", "state of",
-    "deceit", "deceitful", "deceitfulness", "dishonesty", "double dealing",
+    "surgery", "surgical", "incision", "excision", "amputation",
   ],
 };
 
 const BLOCKED_TOKEN_PREFIXES = [
   "medic", "anatom", "patholog", "diagnos", "symptom", "infect", "lesion",
-  "genital", "peni", "vagin", "vulv", "uter", "testicul", "rectal",
-  "clinic", "hospital", "physician", "surgeon", "surg", "incis", "excis",
+  "genital", "penis", "penile", "vagin", "vulv", "uter", "testicul", "rectal",
+  "clinic", "hospital", "physician", "surgeon", "surg", "incision", "excision",
   "amput", "cathet", "scalpel", "syring", "inject", "biops", "endoscop",
-  "sex", "porn", "erotic", "nud", "masturb", "orgasm",
-  "injur", "wound", "trauma", "fractur", "bleed", "blood", "corpse",
+  "sexual", "porn", "erotic", "nudist", "masturb", "orgasm",
+  "injur", "wound", "trauma", "fractur", "bleed", "bloodshed", "bloodstain", "corpse",
 ] as const;
-
-const CATEGORY_MARKERS: Record<VisualCategory, readonly string[]> = {
-  [VisualCategory.PLANT]: [
-    "plant", "plants", "flower", "flowers", "flowering", "tree", "trees", "shrub",
-    "shrubs", "herb", "herbs", "botanical", "botany", "genus", "species",
-    "perennial", "wildflower", "wildflowers", "blossom", "blossoms",
-  ],
-  [VisualCategory.ANIMAL]: [
-    "animal", "animals", "bird", "birds", "mammal", "mammals", "fish", "insect",
-    "insects", "reptile", "reptiles", "amphibian", "amphibians",
-  ],
-  [VisualCategory.ARCHITECTURE]: [
-    "architecture", "architectural", "building", "buildings", "column", "columns",
-    "colonnade", "arch", "arches", "temple", "temples", "facade", "tower", "towers",
-    "bell tower", "church", "cathedral", "dome", "roof", "structure", "structural",
-    "monument",
-  ],
-  [VisualCategory.OBJECT]: [
-    "object", "objects", "tool", "tools", "machine", "machines", "device", "devices",
-    "vessel", "container", "furniture", "chair", "table",
-  ],
-  [VisualCategory.MATERIAL]: [
-    "material", "materials", "substance", "metal", "wood", "wooden", "fabric", "stone",
-    "glass", "ceramic", "leather",
-  ],
-  [VisualCategory.PLACE]: [
-    "place", "location", "landscape", "site", "city", "country", "village",
-    "island", "park", "garden",
-  ],
-  [VisualCategory.GARMENT]: [
-    "garment", "garments", "clothing", "clothes", "dress", "coat", "shirt", "trousers",
-    "skirt", "hat", "footwear", "shoe", "shoes",
-  ],
-  [VisualCategory.FOOD]: [
-    "food", "dish", "meal", "fruit", "vegetable", "bread", "cake", "cheese", "dessert",
-    "cuisine",
-  ],
-  [VisualCategory.VEHICLE]: [
-    "vehicle", "vehicles", "car", "automobile", "truck", "bus", "train", "aircraft",
-    "airplane", "boat", "ship", "bicycle", "motorcycle",
-  ],
-  [VisualCategory.INSTRUMENT]: [
-    "instrument", "instruments", "guitar", "piano", "violin", "horn", "flute", "drum",
-    "organ", "harp", "saxophone",
-  ],
-  [VisualCategory.LANDFORM]: [
-    "landform", "mountain", "hill", "valley", "canyon", "cliff", "plateau", "plain",
-    "dune", "volcano", "glacier", "waterfall",
-  ],
-  [VisualCategory.VISUAL_STYLE]: [
-    "visual", "style", "pattern", "design", "aesthetic", "appearance", "motif", "colour",
-    "color", "texture", "ornament", "decorative",
-  ],
-};
 
 const BLOCKED_MARKERS = Object.values(BLOCKED_CLASS_MARKERS).flat();
-const CATEGORY_MARKER_ENTRIES = Object.entries(CATEGORY_MARKERS) as [
-  VisualCategory,
-  readonly string[],
-][];
-
-const AMBIGUITY_MARKERS = [
-  "ambiguous", "unrelated sense", "unrelated senses", "different meanings",
-  "multiple distinct", "no dominant", "various unrelated",
-] as const;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
 const LITERAL_QUERY = /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} '\u2019-]*$/u;
 const QUERY_OPERATORS: Record<string, true> = { and: true, or: true, not: true };
+
+const NOUN_PART_OF_SPEECH =
+  /^(?:(?:common|proper|countable|uncountable|count|mass|collective|plural|singular|concrete) )?noun(?: phrase)?(?: \((?:countable|uncountable|plural|singular)\))?$/u;
+const NON_TANGIBLE_HEAD =
+  /\b(?:abstraction|concept|idea|relation|relationship|aspect|factor|quality|characteristic|attribute|property|state|condition|feeling|emotion|trait|ability|capacity|tendency|behaviou?r|conduct|action|act|activity|event|occasion|ceremony|process|procedure|practice|method|technique|manner|way|style|hue|colou?r|shade|tone|abundance|status|rank|role|occupation|profession|person|people|individual|someone|somebody|man|woman|worker|craftsman|artisan|group|crowd)\b/u;
+const RELATIONAL_HEAD = /\b(?:component|part|element|member)s?\b/u;
+const GENERIC_RELATIONAL_TARGET =
+  /\b(?:of|in|within|forming|making up)\s+(?:(?:a|an|the|any|some|larger|greater|other|complex|organized)\s+)*(?:something|anything|whole|system|group|organization|body|mixture|entity|thing)\b/u;
+
+/**
+ * Rejects clearly ineligible senses before semantic model selection. This is not
+ * proof that a noun names a recognizable referent: the model must check that too.
+ * Inspect the defining head, not examples or an object's uses and surroundings.
+ */
+export function isTangibleVisualSense(sense: SenseCard): boolean {
+  if (!NOUN_PART_OF_SPEECH.test(caseFold(normalizeText(sense.partOfSpeech))) ||
+      CONTROL_CHARACTERS.test(sense.definition)) return false;
+  const definition = searchableText(sense.definition);
+  if (definition.length === 0) return false;
+  const head = definition.split(
+    /\b(?:used|using|made|designed|intended|serving|worn|found|occurring|executed|consisting|composed|that|which|who|whose|with|for|of|in|on|at|by|from|to|during)\b/u,
+    1,
+  )[0]!;
+  if (head.trim().length === 0 || NON_TANGIBLE_HEAD.test(head)) return false;
+  // A part of a sundial may be a named object; a part of "something" is only a relation.
+  return !RELATIONAL_HEAD.test(head) ||
+    (head !== definition && !GENERIC_RELATIONAL_TARGET.test(definition));
+}
 
 function object(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -192,15 +131,6 @@ export function isSensitiveVisualText(value: string): boolean {
     containsBlockedPrefix(value);
 }
 
-function categoriesIn(text: string): ReadonlySet<VisualCategory> {
-  const padded = ` ${searchableText(text)} `;
-  const categories = new Set<VisualCategory>();
-  for (const [category, markers] of CATEGORY_MARKER_ENTRIES) {
-    if (markers.some((marker) => padded.includes(` ${marker} `))) categories.add(category);
-  }
-  return categories;
-}
-
 export function isValidVisualQuery(value: string): boolean {
   if (CONTROL_CHARACTERS.test(value)) return false;
   const normalized = normalizeText(value);
@@ -219,7 +149,7 @@ export function isValidVisualDescription(value: string): boolean {
 }
 
 /**
- * Validates optional provider metadata without ever promoting an ineligible entry.
+ * Validates the selected sense and proposed depiction, not unrelated senses.
  * A null result is intentionally indistinguishable from an omitted descriptor.
  */
 export function validateVisualIntent(
@@ -243,28 +173,17 @@ export function validateVisualIntent(
   const query = normalizeText(value.query);
   const description = normalizeText(value.description);
 
+  const referencedSense = senses[value.sense_index]!;
+  if (!isTangibleVisualSense(referencedSense)) return null;
   const policyTexts = [
     displayText,
-    ...senses.flatMap((sense) => [sense.partOfSpeech, sense.definition, sense.exampleSentence]),
+    referencedSense.partOfSpeech,
+    referencedSense.definition,
+    referencedSense.exampleSentence,
     query,
     description,
   ];
-  if (policyTexts.some((text) =>
-    isSensitiveVisualText(text) ||
-    containsMarker(text, AMBIGUITY_MARKERS)
-  )) {
-    return null;
-  }
-
-  const referencedSense = senses[value.sense_index]!;
-  for (let index = 0; index < senses.length; index += 1) {
-    if (index === value.sense_index) continue;
-    const competingSense = senses[index]!;
-    const competingCategories = categoriesIn(
-      `${competingSense.partOfSpeech} ${competingSense.definition} ${competingSense.exampleSentence}`,
-    );
-    if (competingCategories.size > 0 && !competingCategories.has(category)) return null;
-  }
+  if (policyTexts.some(isSensitiveVisualText)) return null;
 
   return {
     senseIndex: value.sense_index,

@@ -181,6 +181,30 @@ async function admin(request: Request, env: AdminEnv, pathname: string): Promise
         retryFailures: body.retryFailures,
       }));
     }
+    if (request.method === "POST" && pathname === "/admin/refresh-images") {
+      const body = object(await readJson(request));
+      if (body === null || !exactKeys(body, ["afterId", "limit"]) ||
+          !Number.isSafeInteger(body.afterId) || (body.afterId as number) < 0 ||
+          !Number.isSafeInteger(body.limit) || (body.limit as number) < 1 ||
+          (body.limit as number) > 3) {
+        return json({ error: "invalid request" }, 400);
+      }
+      return json(await owner(env).refreshImages({
+        afterId: body.afterId as number, limit: body.limit as number,
+      }));
+    }
+    if (request.method === "POST" && pathname === "/admin/audit-images") {
+      const body = object(await readJson(request));
+      if (body === null || !exactKeys(body, ["afterId", "limit"]) ||
+          !Number.isSafeInteger(body.afterId) || (body.afterId as number) < 0 ||
+          !Number.isSafeInteger(body.limit) || (body.limit as number) < 1 ||
+          (body.limit as number) > 10) {
+        return json({ error: "invalid request" }, 400);
+      }
+      return json(await owner(env).auditImages({
+        afterId: body.afterId as number, limit: body.limit as number,
+      }));
+    }
     if (request.method === "GET" && pathname === "/admin/inspector-data") {
       return new Response(JSON.stringify(await owner(env).inspectorData()), {
         headers: INSPECTOR_JSON_HEADERS,

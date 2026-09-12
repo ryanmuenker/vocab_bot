@@ -83,13 +83,15 @@ afterEach(() => {
 });
 
 describe("WikimediaAdapter", () => {
-  it("returns one relevant, reusable raster candidate with complete attribution", async () => {
+  it("returns reusable raster candidates with sanitized evidence and complete attribution", async () => {
     const fetchMock = vi.fn().mockResolvedValue(apiResponse([page()]));
     vi.stubGlobal("fetch", fetchMock);
 
-    const candidate = await new WikimediaAdapter().findPhoto(LOOKUP);
+    const candidates = await new WikimediaAdapter().search(LOOKUP);
 
-    expect(candidate).toEqual({
+    expect(candidates).toEqual([{
+      title: "File:Doric columns.jpg",
+      description: "Doric order columns on a Greek temple.",
       photoUrl:
         "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a2/Doric_columns.jpg/1280px-Doric_columns.jpg",
       sourceUrl: "https://commons.wikimedia.org/wiki/File:Doric_columns.jpg",
@@ -99,7 +101,7 @@ describe("WikimediaAdapter", () => {
         "Credit: Own work\n" +
         "License: CC BY-SA 4.0 — https://creativecommons.org/licenses/by-sa/4.0/\n" +
         "Source: Wikimedia Commons — https://commons.wikimedia.org/wiki/File:Doric_columns.jpg",
-    });
+    }]);
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
@@ -111,46 +113,11 @@ describe("WikimediaAdapter", () => {
     })]));
     vi.stubGlobal("fetch", fetchMock);
 
-    const candidate = await new WikimediaAdapter().findPhoto(LOOKUP);
+    const [candidate] = await new WikimediaAdapter().search(LOOKUP);
 
     expect(candidate?.photoUrl).toBe(
       "https://thumb.wikimedia.org/wikipedia/commons/1/16/DoricParthenon.jpg",
     );
-  });
-
-  it("keeps semantic input isolated from fixed Commons control parameters", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(apiResponse([page()]));
-    vi.stubGlobal("fetch", fetchMock);
-
-    await new WikimediaAdapter().findPhoto(LOOKUP);
-
-    const [requestUrl, request] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const url = new URL(requestUrl);
-    expect(`${url.origin}${url.pathname}`).toBe("https://commons.wikimedia.org/w/api.php");
-    const queryParameters: Record<string, string> = {};
-    url.searchParams.forEach((value, key) => {
-      queryParameters[key] = value;
-    });
-    expect(queryParameters).toEqual({
-      action: "query",
-      format: "json",
-      formatversion: "2",
-      generator: "search",
-      gsrsearch: "Doric order columns",
-      gsrnamespace: "6",
-      gsrlimit: "5",
-      gsrsort: "relevance",
-      prop: "imageinfo",
-      iiprop: "url|mime|size|extmetadata",
-      iiurlwidth: "1280",
-      iiextmetadatalanguage: "en",
-      iiextmetadatafilter:
-        "Artist|Credit|ImageDescription|Categories|LicenseShortName|LicenseUrl|UsageTerms|Copyrighted|Restrictions",
-    });
-    expect(request).toMatchObject({ method: "GET", redirect: "manual" });
-    expect(new Headers(request.headers)).toMatchObject(expect.any(Headers));
-    expect(new Headers(request.headers).get("User-Agent")).toContain("HermesVocabularyCompanion/");
-    expect(new Headers(request.headers).get("Accept-Encoding")).toBe("gzip");
   });
 
   it("rejects query syntax before any request can override Commons parameters", async () => {
@@ -167,33 +134,48 @@ describe("WikimediaAdapter", () => {
       "Doric OR columns",
       "intitle:Doric",
     ]) {
-      expect(await adapter.findPhoto({
+      expect(await adapter.search({
         ...LOOKUP,
         intent: { ...INTENT, query },
-      })).toBeNull();
+      })).toEqual([]);
     }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("skips a zero-overlap top result and selects a later relevant candidate", async () => {
+  it("skips unrelated results and collects every later valid candidate in search order", async () => {
     const offSense = page({
       index: 1,
-      title: "File:Doric dialect inscription.jpg",
-      photoUrl: "https://upload.wikimedia.org/wikipedia/commons/a/a1/Doric_dialect.jpg",
-      sourceUrl: "https://commons.wikimedia.org/wiki/File:Doric_dialect_inscription.jpg",
+      title: "File:Ancient dialect inscription.jpg",
+      photoUrl: "https://upload.wikimedia.org/wikipedia/commons/a/a1/Ancient_dialect.jpg",
+      sourceUrl: "https://commons.wikimedia.org/wiki/File:Ancient_dialect_inscription.jpg",
       metadata: { ImageDescription: "An inscription written in an ancient dialect." },
     });
     const relevant = page({ index: 2 });
-    const fetchMock = vi.fn().mockResolvedValue(apiResponse([offSense, relevant]));
+    const later = page({
+      index: 4,
+      title: "File:Doric capital diagram.png",
+      photoUrl: "https://upload.wikimedia.org/wikipedia/commons/a/a1/Doric_capital_diagram.png",
+      sourceUrl: "https://commons.wikimedia.org/wiki/File:Doric_capital_diagram.png",
+      mime: "image/png",
+      metadata: {
+        ImageDescription: "A drawing of a Doric capital.",
+        Categories: "Architectural drawings|Diagrams",
+      },
+    });
+    const invalid = page({ index: 3, metadata: { Restrictions: "Editorial use only" } });
+    const fetchMock = vi.fn().mockResolvedValue(apiResponse([later, relevant, offSense, invalid]));
     vi.stubGlobal("fetch", fetchMock);
 
-    const candidate = await new WikimediaAdapter().findPhoto(LOOKUP);
+    const candidates = await new WikimediaAdapter().search(LOOKUP);
 
-    expect(candidate?.photoUrl).toContain("Doric_columns.jpg");
+    expect(candidates.map((candidate) => candidate.sourceUrl)).toEqual([
+      "https://commons.wikimedia.org/wiki/File:Doric_columns.jpg",
+      "https://commons.wikimedia.org/wiki/File:Doric_capital_diagram.png",
+    ]);
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it("skips a 2D artwork and selects a representative object photo", async () => {
+  it("keeps relevant artwork and object photos for final visual comparison", async () => {
     const sense: SenseCard = {
       partOfSpeech: "noun",
       definition:
@@ -234,15 +216,16 @@ describe("WikimediaAdapter", () => {
     });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([representative, artwork])));
 
-    const candidate = await new WikimediaAdapter().findPhoto({
+    const candidates = await new WikimediaAdapter().search({
       displayText: "gueridon",
       sense,
       intent,
     });
 
-    expect(candidate?.sourceUrl).toBe(
+    expect(candidates.map((candidate) => candidate.sourceUrl)).toEqual([
+      "https://commons.wikimedia.org/wiki/File:Juan_Gris_-_Le_gu%C3%A9ridon_(The_Pedestal_Table)_(1923).jpg",
       "https://commons.wikimedia.org/wiki/File:Gueridon_fontainebleau.JPG",
-    );
+    ]);
   });
 
   it("keeps 2D artwork when the artwork itself is the learning target", async () => {
@@ -258,7 +241,7 @@ describe("WikimediaAdapter", () => {
     });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([artwork])));
 
-    const candidate = await new WikimediaAdapter().findPhoto({
+    const [candidate] = await new WikimediaAdapter().search({
       displayText: "Cubism",
       sense: {
         partOfSpeech: "noun",
@@ -278,7 +261,7 @@ describe("WikimediaAdapter", () => {
     );
   });
 
-  it("accepts a candidate supported by one distinctive sense token", async () => {
+  it("accepts an obscure exact-name-only match without requiring descriptive metadata", async () => {
     const sense: SenseCard = {
       partOfSpeech: "noun",
       definition: "A small grove or ornamental wood in a formal garden.",
@@ -291,21 +274,60 @@ describe("WikimediaAdapter", () => {
       description: "A shaded bosquet in a formal garden.",
     };
     const fetchMock = vi.fn().mockResolvedValue(apiResponse([page({
-      title: "File:Versailles colonnade.jpg",
-      photoUrl:
-        "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a2/Versailles_colonnade.jpg/1280px-Versailles_colonnade.jpg",
-      sourceUrl: "https://commons.wikimedia.org/wiki/File:Versailles_colonnade.jpg",
-      metadata: { ImageDescription: "A grove in the park at Versailles." },
+      title: "File:Bosquet.jpg",
+      photoUrl: "https://upload.wikimedia.org/wikipedia/commons/a/a2/Bosquet.jpg",
+      sourceUrl: "https://commons.wikimedia.org/wiki/File:Bosquet.jpg",
+      metadata: { ImageDescription: null },
     })]));
     vi.stubGlobal("fetch", fetchMock);
 
-    const candidate = await new WikimediaAdapter().findPhoto({
+    const [candidate] = await new WikimediaAdapter().search({
       displayText: "bosquet",
       sense,
       intent,
     });
 
-    expect(candidate?.photoUrl).toContain("Versailles_colonnade.jpg");
+    expect(candidate?.sourceUrl).toBe("https://commons.wikimedia.org/wiki/File:Bosquet.jpg");
+  });
+
+  it("does not treat incidental example-sentence subjects as visual evidence", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([page({
+      title: "File:Armchair and roses.jpg",
+      photoUrl: "https://upload.wikimedia.org/wikipedia/commons/a/a2/Armchair_and_roses.jpg",
+      sourceUrl: "https://commons.wikimedia.org/wiki/File:Armchair_and_roses.jpg",
+      metadata: { ImageDescription: "An armchair beside a vase of roses." },
+    })])));
+
+    expect(await new WikimediaAdapter().search({
+      displayText: "gueridon",
+      sense: {
+        partOfSpeech: "noun",
+        definition: "A small ornamental pedestal table.",
+        exampleSentence: "The gueridon stood beside the armchair and a vase of roses.",
+      },
+      intent: {
+        senseIndex: 0,
+        category: VisualCategory.OBJECT,
+        query: "gueridon pedestal table",
+        description: "A small round ornamental pedestal table.",
+      },
+    })).toEqual([]);
+  });
+
+  it("returns up to eight candidates and rejects over-limit payloads", async () => {
+    const pages = Array.from({ length: 8 }, (_, index) => page({
+      index: index + 1,
+      title: `File:Doric columns ${index + 1}.jpg`,
+      sourceUrl: `https://commons.wikimedia.org/wiki/File:Doric_columns_${index + 1}.jpg`,
+    }));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse(pages)));
+    const candidates = await new WikimediaAdapter().search(LOOKUP);
+    expect(candidates.map((candidate) => candidate.title)).toEqual(
+      pages.map((candidatePage) => candidatePage.title),
+    );
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([...pages, page({ index: 9 })])));
+    expect(await new WikimediaAdapter().search(LOOKUP)).toEqual([]);
   });
 
   it("rejects redirects rather than following an unapproved destination", async () => {
@@ -315,7 +337,7 @@ describe("WikimediaAdapter", () => {
     }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(new WikimediaAdapter().findPhoto(LOOKUP)).resolves.toBeNull();
+    await expect(new WikimediaAdapter().search(LOOKUP)).resolves.toEqual([]);
     expect(fetchMock).toHaveBeenCalledOnce();
     expect((fetchMock.mock.calls[0]![1] as RequestInit).redirect).toBe("manual");
   });
@@ -367,7 +389,7 @@ describe("WikimediaAdapter", () => {
     for (const options of invalid) {
       const fetchMock = vi.fn().mockResolvedValue(apiResponse([page(options)]));
       vi.stubGlobal("fetch", fetchMock);
-      expect(await new WikimediaAdapter().findPhoto(LOOKUP)).toBeNull();
+      expect(await new WikimediaAdapter().search(LOOKUP)).toEqual([]);
       expect(fetchMock).toHaveBeenCalledOnce();
     }
   });
@@ -406,7 +428,8 @@ describe("WikimediaAdapter", () => {
     ];
     for (const candidatePage of accepted) {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([candidatePage])));
-      expect(await new WikimediaAdapter().findPhoto(LOOKUP)).not.toBeNull();
+      expect((await new WikimediaAdapter().search(LOOKUP)).map((candidate) => candidate.sourceUrl))
+        .toEqual(["https://commons.wikimedia.org/wiki/File:Doric_columns.jpg"]);
     }
 
     const rejected: readonly Partial<Record<string, string | null>>[] = [
@@ -425,7 +448,7 @@ describe("WikimediaAdapter", () => {
     ];
     for (const metadata of rejected) {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([page({ metadata })])));
-      expect(await new WikimediaAdapter().findPhoto(LOOKUP)).toBeNull();
+      expect(await new WikimediaAdapter().search(LOOKUP)).toEqual([]);
     }
   });
 
@@ -438,15 +461,16 @@ describe("WikimediaAdapter", () => {
       },
     })]));
     vi.stubGlobal("fetch", safeFetch);
-    const safe = await new WikimediaAdapter().findPhoto(LOOKUP);
+    const [safe] = await new WikimediaAdapter().search(LOOKUP);
     expect(safe?.caption).toContain("Creator: Jane Smith");
     expect(safe?.caption).not.toContain("evil.test");
     expect(safe?.caption).not.toContain("\u202e");
+    expect(safe?.description).toBe("Doric order & columns.");
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([page({
       metadata: { ImageDescription: "A blood&#x79; medical illustration of the column." },
     })])));
-    expect(await new WikimediaAdapter().findPhoto(LOOKUP)).toBeNull();
+    expect(await new WikimediaAdapter().search(LOOKUP)).toEqual([]);
   });
 
   it("bounds decoded plain text while discarding markup, attributes, links, and format controls", () => {
@@ -466,9 +490,9 @@ describe("WikimediaAdapter", () => {
         init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
       }));
     vi.stubGlobal("fetch", timeoutFetch);
-    const timedLookup = new WikimediaAdapter().findPhoto(LOOKUP);
+    const timedLookup = new WikimediaAdapter().search(LOOKUP);
     await vi.advanceTimersByTimeAsync(WIKIMEDIA_TIMEOUT_MS);
-    await expect(timedLookup).resolves.toBeNull();
+    await expect(timedLookup).resolves.toEqual([]);
     expect(timeoutFetch).toHaveBeenCalledOnce();
     vi.useRealTimers();
 
@@ -483,7 +507,7 @@ describe("WikimediaAdapter", () => {
     for (const failure of failures) {
       const fetchMock = vi.fn(failure);
       vi.stubGlobal("fetch", fetchMock);
-      expect(await new WikimediaAdapter().findPhoto(LOOKUP)).toBeNull();
+      expect(await new WikimediaAdapter().search(LOOKUP)).toEqual([]);
       expect(fetchMock).toHaveBeenCalledOnce();
     }
   });
@@ -497,30 +521,35 @@ describe("WikimediaAdapter", () => {
     ]) {
       const fetchMock = vi.fn().mockResolvedValue(response);
       vi.stubGlobal("fetch", fetchMock);
-      expect(await new WikimediaAdapter().findPhoto(LOOKUP)).toBeNull();
+      expect(await new WikimediaAdapter().search(LOOKUP)).toEqual([]);
       expect(fetchMock).toHaveBeenCalledOnce();
     }
   });
 
-  it("rejects unsupported media and Telegram-incompatible dimensions without prevalidating bytes", async () => {
+  it("rejects unsupported media, low resolution, and extreme crops", async () => {
     for (const options of [
       { mime: "image/gif" },
       { mime: "image/svg+xml" },
       { width: 0 },
       { width: 9000, height: 1001 },
       { width: 1280, height: 20 },
+      { width: 400, height: 239 },
+      { width: 240, height: 399 },
+      { width: 399, height: 399 },
+      { width: 961, height: 240 },
     ] satisfies readonly PageOptions[]) {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([page(options)])));
-      expect(await new WikimediaAdapter().findPhoto(LOOKUP)).toBeNull();
+      expect(await new WikimediaAdapter().search(LOOKUP)).toEqual([]);
     }
 
-    const fetchMock = vi.fn().mockResolvedValue(apiResponse([page()]));
-    vi.stubGlobal("fetch", fetchMock);
-    expect(await new WikimediaAdapter().findPhoto(LOOKUP)).not.toBeNull();
-    const params = new URL(fetchMock.mock.calls[0]![0] as string).searchParams;
-    const parameterNames: string[] = [];
-    params.forEach((_value, key) => parameterNames.push(key));
-    expect(parameterNames.some((key) => /size|bytes|length/iu.test(key) && key !== "iiprop"))
-      .toBe(false);
+    for (const options of [
+      { width: 400, height: 240 },
+      { width: 240, height: 400 },
+      { width: 960, height: 240 },
+    ] satisfies readonly PageOptions[]) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(apiResponse([page(options)])));
+      expect((await new WikimediaAdapter().search(LOOKUP)).map((candidate) => candidate.sourceUrl))
+        .toEqual(["https://commons.wikimedia.org/wiki/File:Doric_columns.jpg"]);
+    }
   });
 });

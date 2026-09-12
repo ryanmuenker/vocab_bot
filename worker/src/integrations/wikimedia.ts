@@ -1,5 +1,6 @@
-import { VisualCategory, type SenseCard, type VisualIntent } from "../domain/models";
-import { formatWikimediaCaption } from "../domain/formatting";
+import type { ImageLookupRequest, ImageSearchCandidate } from "./image-types";
+import { readBoundedJson } from "./image-http";
+import { formatPhotoCaption } from "../domain/formatting";
 import { caseFold } from "../domain/normalization";
 import {
   isSensitiveVisualText,
@@ -10,7 +11,7 @@ import {
 const WIKIMEDIA_ENDPOINT = "https://commons.wikimedia.org/w/api.php";
 const WIKIMEDIA_APPLICATION_AGENT =
   "HermesVocabularyCompanion/1.0 (https://vocab.ryanmuenker.com)";
-const WIKIMEDIA_RESULT_LIMIT = 5;
+const WIKIMEDIA_RESULT_LIMIT = 8;
 const WIKIMEDIA_THUMB_WIDTH = 1280;
 export const WIKIMEDIA_TIMEOUT_MS = 8_000;
 export const MAX_WIKIMEDIA_RESPONSE_BYTES = 1_048_576;
@@ -23,7 +24,9 @@ const MAX_ATTRIBUTION_FIELD_LENGTH = 240;
 const MAX_LICENSE_FIELD_LENGTH = 120;
 const MAX_RESTRICTIONS_LENGTH = 240;
 const MAX_IMAGE_DIMENSION_SUM = 10_000;
-const MAX_IMAGE_ASPECT_RATIO = 20;
+const MAX_IMAGE_ASPECT_RATIO = 4;
+const MIN_IMAGE_SHORT_SIDE = 240;
+const MIN_IMAGE_LONG_SIDE = 400;
 const MIN_RELEVANCE_TOKEN_MATCHES = 1;
 
 const SUPPORTED_MIME_TYPES: Readonly<Record<string, true>> = {
@@ -70,39 +73,6 @@ const STOP_WORDS: Readonly<Record<string, true>> = {
   were: true,
   with: true,
 };
-const TWO_DIMENSIONAL_ARTWORK_TOKENS: Readonly<Record<string, true>> = {
-  draw: true,
-  drawing: true,
-  engrav: true,
-  engraving: true,
-  etch: true,
-  etching: true,
-  lithograph: true,
-  paint: true,
-  painting: true,
-  print: true,
-};
-const ARTWORK_TARGET_TOKENS: Readonly<Record<string, true>> = {
-  art: true,
-  artwork: true,
-  draw: true,
-  drawing: true,
-  engrav: true,
-  engraving: true,
-  etch: true,
-  etching: true,
-  fresco: true,
-  frescoe: true,
-  illustration: true,
-  lithograph: true,
-  mural: true,
-  paint: true,
-  painting: true,
-  portrait: true,
-  print: true,
-  watercolor: true,
-  watercolour: true,
-};
 const HTML_ENTITIES: Readonly<Record<string, string>> = {
   amp: "&",
   apos: "'",
@@ -115,18 +85,6 @@ const FORMAT_CONTROLS =
   /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/gu;
 const RAW_URL = /\b(?:https?:\/\/|www\.)[^\s<>{}\[\]"']+/giu;
 const WHITESPACE = /\p{White_Space}+/gu;
-
-export interface WikimediaLookupRequest {
-  readonly displayText: string;
-  readonly sense: SenseCard;
-  readonly intent: VisualIntent;
-}
-
-export interface WikimediaPhotoCandidate {
-  readonly photoUrl: string;
-  readonly caption: string;
-  readonly sourceUrl: string;
-}
 
 interface CanonicalMetadata {
   readonly value: string;
@@ -227,42 +185,6 @@ function object(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-
-async function readBoundedJson(response: Response): Promise<unknown | null> {
-  const declaredLength = response.headers.get("Content-Length");
-  if (
-    declaredLength !== null &&
-    (!Number.isSafeInteger(Number(declaredLength)) ||
-      Number(declaredLength) < 0 ||
-      Number(declaredLength) > MAX_WIKIMEDIA_RESPONSE_BYTES)
-  ) return null;
-  if (response.body === null) return null;
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_WIKIMEDIA_RESPONSE_BYTES) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  } catch {
-    return null;
-  }
-}
 function findTagEnd(value: string, start: number): number {
   let quote: "\"" | "'" | null = null;
   for (let index = start + 1; index < value.length; index += 1) {
@@ -370,43 +292,16 @@ function intersectionSize(left: ReadonlySet<string>, right: ReadonlySet<string>)
   return matches;
 }
 
-function isTwoDimensionalArtwork(categories: string): boolean {
-  const tokens = distinctiveTokens(categories);
-  for (const token of tokens) {
-    if (Object.hasOwn(TWO_DIMENSIONAL_ARTWORK_TOKENS, token)) return true;
-  }
-  const searchableCategories = caseFold(categories.normalize("NFKC"))
-    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
-    .trim();
-  return ` ${searchableCategories} `.includes(" 2d work ");
-}
-
-function targetsArtwork(request: WikimediaLookupRequest): boolean {
-  if (request.intent.category === VisualCategory.VISUAL_STYLE) return true;
-  const tokens = distinctiveTokens(`${request.displayText} ${request.intent.query}`);
-  for (const token of tokens) {
-    if (Object.hasOwn(ARTWORK_TARGET_TOKENS, token)) return true;
-  }
-  return false;
-}
-
 function isRelevantCandidate(
   title: string,
   description: string,
-  request: WikimediaLookupRequest,
+  request: ImageLookupRequest,
 ): boolean {
-  const entryTokens = distinctiveTokens(request.displayText);
-  const primaryTokens = distinctiveTokens(`${request.intent.query} ${request.intent.description}`);
-  const senseTokens = distinctiveTokens(
-    `${request.sense.partOfSpeech} ${request.sense.definition} ${request.sense.exampleSentence}`,
+  const subjectTokens = distinctiveTokens(
+    `${request.displayText} ${request.intent.query} ${request.intent.description}`,
   );
-  for (const token of entryTokens) {
-    primaryTokens.delete(token);
-    senseTokens.delete(token);
-  }
   const candidateTokens = distinctiveTokens(`${title} ${description}`);
-  return intersectionSize(primaryTokens, candidateTokens) >= MIN_RELEVANCE_TOKEN_MATCHES ||
-    intersectionSize(senseTokens, candidateTokens) >= MIN_RELEVANCE_TOKEN_MATCHES;
+  return intersectionSize(subjectTokens, candidateTokens) >= MIN_RELEVANCE_TOKEN_MATCHES;
 }
 
 function normalizeLicenseText(value: string): string {
@@ -514,7 +409,7 @@ function parseAttribution(metadata: Record<string, unknown>): AttributionMetadat
   return { creator, credit, license, licenseUrl };
 }
 
-function validQuery(request: WikimediaLookupRequest): boolean {
+function validQuery(request: ImageLookupRequest): boolean {
   const { query, description } = request.intent;
   if (!isValidVisualQuery(query) || !isValidVisualDescription(description)) return false;
   return [
@@ -579,14 +474,17 @@ function validImageDimensions(width: unknown, height: unknown): boolean {
     !Number.isInteger(width) || !Number.isInteger(height) ||
     width <= 0 || height <= 0 || width + height > MAX_IMAGE_DIMENSION_SUM
   ) return false;
-  return Math.max(width, height) / Math.min(width, height) <= MAX_IMAGE_ASPECT_RATIO;
+  const shortSide = Math.min(width, height);
+  const longSide = Math.max(width, height);
+  return shortSide >= MIN_IMAGE_SHORT_SIDE && longSide >= MIN_IMAGE_LONG_SIDE &&
+    longSide / shortSide <= MAX_IMAGE_ASPECT_RATIO;
 }
 
 
 function parseCandidate(
   page: unknown,
-  request: WikimediaLookupRequest,
-): WikimediaPhotoCandidate | null {
+  request: ImageLookupRequest,
+): ImageSearchCandidate | null {
   const pageObject = object(page);
   if (pageObject === null || pageObject.ns !== 6 || typeof pageObject.title !== "string") {
     return null;
@@ -611,9 +509,7 @@ function parseCandidate(
   const categoriesField = metadataValue(metadata, "Categories", MAX_CATEGORIES_LENGTH);
   if (
     categoriesField?.truncated === true ||
-    (categoriesField !== null &&
-      isTwoDimensionalArtwork(categoriesField.value) &&
-      !targetsArtwork(request))
+    (categoriesField !== null && isSensitiveVisualText(categoriesField.value))
   ) return null;
   const descriptionField = metadataValue(metadata, "ImageDescription", MAX_DESCRIPTION_LENGTH);
   const description = descriptionField?.value ?? "";
@@ -624,15 +520,22 @@ function parseCandidate(
   ) return null;
   const attribution = parseAttribution(metadata);
   if (attribution === null) return null;
-  const caption = formatWikimediaCaption({
+  const caption = formatPhotoCaption({
     imageDescription: request.intent.description,
     creator: attribution.creator,
     credit: attribution.credit,
     licenseName: attribution.license.name,
     licenseUrl: attribution.licenseUrl,
     sourceUrl,
+    sourceName: "Wikimedia Commons",
   });
-  return caption === null ? null : { photoUrl, caption, sourceUrl };
+  return caption === null ? null : {
+    photoUrl,
+    caption,
+    sourceUrl,
+    title: canonicalTitle.value,
+    description,
+  };
 }
 
 function buildRequestUrl(query: string): string {
@@ -658,8 +561,8 @@ function buildRequestUrl(query: string): string {
 }
 
 export class WikimediaAdapter {
-  async findPhoto(request: WikimediaLookupRequest): Promise<WikimediaPhotoCandidate | null> {
-    if (!validQuery(request)) return null;
+  async search(request: ImageLookupRequest): Promise<ImageSearchCandidate[]> {
+    if (!validQuery(request)) return [];
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), WIKIMEDIA_TIMEOUT_MS);
     try {
@@ -673,17 +576,17 @@ export class WikimediaAdapter {
         redirect: "manual",
         signal: controller.signal,
       });
-      if (response.status >= 300 && response.status < 400) return null;
-      if (!response.ok) return null;
-      const body = await readBoundedJson(response);
-      if (body === null) return null;
+      if (response.status >= 300 && response.status < 400) return [];
+      if (!response.ok) return [];
+      const body = await readBoundedJson(response, MAX_WIKIMEDIA_RESPONSE_BYTES);
+      if (body === null) return [];
       const payload = object(body);
-      if (payload === null || Object.hasOwn(payload, "error")) return null;
+      if (payload === null || Object.hasOwn(payload, "error")) return [];
       const query = object(payload.query);
       if (
         query === null || !Array.isArray(query.pages) ||
         query.pages.length > WIKIMEDIA_RESULT_LIMIT
-      ) return null;
+      ) return [];
       const pages = query.pages.map((page, position) => ({ page, position }));
       pages.sort((left, right) => {
         const leftPage = object(left.page);
@@ -692,13 +595,14 @@ export class WikimediaAdapter {
         const rightIndex = typeof rightPage?.index === "number" ? rightPage.index : right.position;
         return leftIndex - rightIndex;
       });
-      for (const result of pages.slice(0, WIKIMEDIA_RESULT_LIMIT)) {
+      const candidates: ImageSearchCandidate[] = [];
+      for (const result of pages) {
         const candidate = parseCandidate(result.page, request);
-        if (candidate !== null) return candidate;
+        if (candidate !== null) candidates.push(candidate);
       }
-      return null;
+      return candidates;
     } catch {
-      return null;
+      return [];
     } finally {
       clearTimeout(timeout);
     }

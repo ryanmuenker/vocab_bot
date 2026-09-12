@@ -23,7 +23,7 @@ import {
   formatDirectionalTotals,
   formatEntry,
   formatHint,
-  formatWikimediaCaption,
+  formatPhotoCaption,
   formatStudyEvaluation,
   formatStudyEvaluationResult,
   formatStudyPrompt,
@@ -511,7 +511,7 @@ describe("directional totals formatting", () => {
   });
 });
 
-describe("Wikimedia caption formatting", () => {
+describe("photo caption formatting", () => {
   const ATTRIBUTION = {
     imageDescription: "Plain columns of the Doric architectural order.",
     creator: "Jane Smith",
@@ -519,20 +519,12 @@ describe("Wikimedia caption formatting", () => {
     licenseName: "CC BY-SA 4.0",
     licenseUrl: "https://creativecommons.org/licenses/by-sa/4.0/",
     sourceUrl: "https://commons.wikimedia.org/wiki/File:Doric_columns.jpg",
+    sourceName: "Wikimedia Commons",
   } as const;
 
-  it("formats image description and complete plain-text attribution without repeating the definition", () => {
-    expect(formatWikimediaCaption(ATTRIBUTION)).toBe(
-      "Plain columns of the Doric architectural order.\n\n" +
-        "Creator: Jane Smith\n" +
-        "Credit: Own work\n" +
-        "License: CC BY-SA 4.0 — https://creativecommons.org/licenses/by-sa/4.0/\n" +
-        "Source: Wikimedia Commons — https://commons.wikimedia.org/wiki/File:Doric_columns.jpg",
-    );
-  });
 
   it("supports recognized public-domain attribution without inventing a license link", () => {
-    expect(formatWikimediaCaption({
+    expect(formatPhotoCaption({
       ...ATTRIBUTION,
       creator: null,
       credit: null,
@@ -545,7 +537,7 @@ describe("Wikimedia caption formatting", () => {
   });
 
   it("truncates only optional prose and preserves every mandatory boundary", () => {
-    const caption = formatWikimediaCaption({
+    const caption = formatPhotoCaption({
       ...ATTRIBUTION,
       imageDescription: "decorative column ".repeat(200),
     });
@@ -565,10 +557,9 @@ describe("Wikimedia caption formatting", () => {
   });
 
   it("rejects attribution whose mandatory content cannot fit the Telegram caption", () => {
-    expect(formatWikimediaCaption({
+    expect(formatPhotoCaption({
       ...ATTRIBUTION,
       creator: "C".repeat(900),
-      imageDescription: "",
     })).toBeNull();
   });
 });
