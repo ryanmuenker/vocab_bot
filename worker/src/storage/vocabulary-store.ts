@@ -1184,6 +1184,10 @@ export class VocabularyStore {
             return { status: StudyStartStatus.CONFLICT, snapshot: null, availableCount: null };
           }
           this.reconcileRollover(open, now);
+          all(this.sql.exec(
+            "UPDATE study_sessions SET status = 'active' WHERE id = ? AND status = 'interrupted'",
+            open.id,
+          ));
           return {
             status: StudyStartStatus.RESUMED,
             snapshot: this.buildSnapshot(open.id),
@@ -1262,7 +1266,9 @@ export class VocabularyStore {
       return this.storage.transactionSync<StudySnapshot | null>(() => {
         const session = this.openSession();
         if (session === null) return null;
-        if (session.mode === StudyMode.REVIEW) this.reconcileRollover(session, now);
+        if (session.mode === StudyMode.REVIEW && session.status === StudySessionStatus.ACTIVE) {
+          this.reconcileRollover(session, now);
+        }
         return this.buildSnapshot(session.id);
       });
     } catch {
@@ -1516,18 +1522,23 @@ export class VocabularyStore {
     return this.queryPrompt(StudyPromptStatus.ANSWERED);
   }
 
-  /** Pause automatic review prompts until ten minutes after the latest vocabulary request. */
+  /** Suspend review work intact and pause automatic prompts until inactivity expires. */
   pauseReviews(now = new Date()): Date {
-    const expiresAt = new Date(now.getTime() + REVIEW_PAUSE_TIMEOUT_MS);
-    all(
-      this.sql.exec(
-        `INSERT INTO companion_state (id, review_pause_expires_at)
-         VALUES (1, ?)
-         ON CONFLICT(id) DO UPDATE SET review_pause_expires_at = excluded.review_pause_expires_at`,
-        isoTimestamp(expiresAt),
-      ),
-    );
-    return expiresAt;
+    return this.storage.transactionSync(() => {
+      const expiresAt = new Date(now.getTime() + REVIEW_PAUSE_TIMEOUT_MS);
+      all(this.sql.exec(
+        "UPDATE study_sessions SET status = 'interrupted' WHERE mode = 'review' AND status = 'active'",
+      ));
+      all(
+        this.sql.exec(
+          `INSERT INTO companion_state (id, review_pause_expires_at)
+           VALUES (1, ?)
+           ON CONFLICT(id) DO UPDATE SET review_pause_expires_at = excluded.review_pause_expires_at`,
+          isoTimestamp(expiresAt),
+        ),
+      );
+      return expiresAt;
+    });
   }
 
   /** Clear an active pause; expired pauses are already logically inactive. */
@@ -1659,7 +1670,7 @@ export class VocabularyStore {
         this.sql.exec<PromptRow>(
           `SELECT p.* FROM study_prompts p
            JOIN study_sessions s ON s.id = p.session_id
-           WHERE s.status IN ('active', 'interrupted')
+           WHERE s.status = 'active'
              AND p.status IN ('delivered', 'answered')
            ORDER BY p.id DESC LIMIT 1`,
         ),
@@ -1999,7 +2010,7 @@ export class VocabularyStore {
         this.sql.exec<PromptRow>(
           `SELECT p.* FROM study_prompts p
            JOIN study_sessions s ON s.id = p.session_id
-           WHERE s.status IN ('active', 'interrupted') AND p.status = ?
+           WHERE s.status = 'active' AND p.status = ?
            ORDER BY p.id DESC LIMIT 1`,
           status,
         ),
@@ -2362,14 +2373,14 @@ export class VocabularyStore {
   }
 
   /**
-   * Rebuild an open review queue once per local-day rollover: an in-flight
-   * delivered or answered prompt keeps its position, a merely prepared one is
-   * retired and its card re-selected, and the rest is re-ordered against
-   * today's due set.
+   * Rebuild at local-day rollover or when resuming an interrupted review.
+   * Resumption preserves the current occurrence, including an unsent retry;
+   * ordinary rollover reselects merely prepared prompts as before.
    */
   private reconcileRollover(session: StudySessionRow, now: Date): void {
     const today = localDate(now, this.timeZone);
-    if (session.local_date === today) return;
+    const resuming = session.status === StudySessionStatus.INTERRUPTED;
+    if (session.local_date === today && !resuming) return;
 
     let prompt = oneOrNull(
       this.sql.exec<{ queue_item_id: number; status: StudyPromptStatus }>(
@@ -2391,7 +2402,7 @@ export class VocabularyStore {
 
     let replacement: StudyCardSnapshot | null = null;
     let replacementWasIntroduced = false;
-    if (prompt !== null && prompt.status === StudyPromptStatus.PREPARED) {
+    if (prompt !== null && prompt.status === StudyPromptStatus.PREPARED && !resuming) {
       const retired = activeRows.find((row) => row.queue_id === prompt!.queue_item_id);
       replacement = retired === undefined ? null : cardSnapshot(retired);
       replacementWasIntroduced = retired !== undefined && retired.introduced_local_date !== null;
@@ -2414,7 +2425,8 @@ export class VocabularyStore {
     const pinnedQueueId =
       prompt !== null &&
       (prompt.status === StudyPromptStatus.DELIVERED ||
-        prompt.status === StudyPromptStatus.ANSWERED)
+        prompt.status === StudyPromptStatus.ANSWERED ||
+        resuming)
         ? prompt.queue_item_id
         : null;
 

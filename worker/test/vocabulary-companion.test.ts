@@ -1156,7 +1156,7 @@ describe("VocabularyCompanion optional photo delivery", () => {
 });
 
 describe("VocabularyCompanion automatic review pause", () => {
-  it("exits an active review, captures words while paused, and resumes explicitly", async () => {
+  it("preserves an active review, captures words while paused, and resumes explicitly", async () => {
     const io = transport();
     const stub = companion("pause-active-review");
     await stub.importSnapshot(library(2));
@@ -1167,10 +1167,6 @@ describe("VocabularyCompanion automatic review pause", () => {
 
     await stub.enqueueTelegramUpdate(message(2, "/pause", "2026-07-23T04:01:00Z"));
     await drain(stub);
-    expect(io.sent[1]).toBe(
-      "Automatic reviews paused. The pause ends 10 minutes after your last vocabulary request. " +
-        "Use /unpause to resume sooner.",
-    );
 
     await stub.enqueueTelegramUpdate(message(3, "obdurate", "2026-07-23T04:02:00Z"));
     await drain(stub);
@@ -1180,14 +1176,14 @@ describe("VocabularyCompanion automatic review pause", () => {
 
     await stub.enqueueTelegramUpdate(message(4, "/unpause", "2026-07-23T04:03:00Z"));
     await drain(stub);
-    expect(io.sent[3]).toBe("Automatic reviews resumed.");
 
     expect(await stub.enqueueDailyReview({
       dedupeKey: "pause-manual-resume",
       nowUtc: "2026-07-23T04:04:00Z",
-    })).toBe("enqueued");
+    })).toBe("silent");
     await drain(stub);
-    expect(io.sent[4]).toContain("What does 'word-1' mean?");
+    expect(io.sent[3]).toContain("What does 'word-1' mean?");
+    expect(io.sent[3]).toContain("Review 1 of 3");
   });
 
   it("persists across eviction, extends on vocabulary requests, and expires after inactivity", async () => {
@@ -1233,6 +1229,119 @@ describe("VocabularyCompanion automatic review pause", () => {
     await drain(stub);
 
     expect(io.sent[1]).toContain("What does 'word-1' mean?");
+  });
+
+  it.each([
+    ["/review", "2026-07-23T04:20:00Z"],
+    ["/unpause", "2026-07-23T04:20:00Z"],
+    ["expiry", "2026-07-23T16:00:00Z"],
+  ])("preserves Again retries and merges eligible work on %s", async (resume, resumeAt) => {
+    const io = transport();
+    const stub = companion(`pause-retry-${resume}`);
+    const initial = library(2);
+    await stub.importSnapshot({
+      ...initial,
+      cards: initial.cards.map((card) => card.entryId === 1 ? card : {
+        ...card,
+        state: "review",
+        stability: encodeReal(3.5),
+        difficulty: encodeReal(5),
+        dueAt: "2026-07-23T04:15:00Z",
+        effectiveDueAt: "2026-07-23T04:15:00Z",
+        lastReviewAt: "2026-07-22T04:00:00Z",
+        repetitions: 1,
+        introducedLocalDate: "2026-07-22",
+      }),
+    });
+    await stub.enqueueTelegramUpdate(message(1, "/review", "2026-07-23T04:00:00Z"));
+    await drain(stub);
+    io.evaluation = { grade: "incorrect", feedback: "Wrong." };
+    await stub.enqueueTelegramUpdate(message(2, "wrong", "2026-07-23T04:01:00Z"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("Review 2 of 2 · 1 due · retry");
+    const before = (await stub.exportSnapshot())!;
+
+    await stub.enqueueTelegramUpdate(message(3, "/pause", "2026-07-23T04:02:00Z"));
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(4, "Supra", "2026-07-23T04:11:00Z"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("✓ Saved.");
+    await evictDurableObject(stub);
+    expect(await stub.enqueueDailyReview({
+      dedupeKey: "still-paused", nowUtc: "2026-07-23T04:19:00Z",
+    })).toBe("silent");
+
+    if (resume === "expiry") {
+      expect(await stub.enqueueDailyReview({ dedupeKey: "resumed", nowUtc: resumeAt }))
+        .toBe("enqueued");
+    } else {
+      await stub.enqueueTelegramUpdate(message(5, resume, resumeAt));
+    }
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("What does 'word-1' mean?");
+    expect(io.sent.at(-1)).toContain("Review 2 of 4 · 3 due · retry");
+    const resumed = (await stub.exportSnapshot())!;
+    expect(resumed.studySessions.map((session) => session.id))
+      .toEqual(before.studySessions.map((session) => session.id));
+    expect(resumed.cards.filter((card) => card.entryId <= 2)).toEqual(before.cards);
+    expect(resumed.studyQueue.filter((item) => item.status !== "completed").map((item) => item.cardId))
+      .toEqual([1, 3, 5]);
+
+    io.evaluation = { grade: "correct", feedback: "Accurate." };
+    await stub.enqueueTelegramUpdate(message(6, "definition one", resumeAt));
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(7, "good", resumeAt));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("What does 'word-2' mean?");
+    const finished = (await stub.exportSnapshot())!;
+    expect(finished.reviewAttempts.at(-1)).toMatchObject({
+      isSameSessionRetry: 1,
+      retryOfAttemptId: before.reviewAttempts[0]!.id,
+    });
+  });
+
+  it("resumes an unanswered effort rating without losing or regrading the answer", async () => {
+    const io = transport();
+    const stub = companion("pause-awaiting-rating");
+    await stub.importSnapshot(library(2));
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(2, "definition one"));
+    await drain(stub);
+    const before = (await stub.exportSnapshot())!;
+    await stub.enqueueTelegramUpdate(message(3, "/pause"));
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(4, "Supra"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("✓ Saved.");
+    await stub.enqueueTelegramUpdate(message(5, "/unpause"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("Grade: Correct");
+    expect(io.sent.at(-1)).toContain("Good");
+    const modelCalls = io.modelCalls();
+    await stub.enqueueTelegramUpdate(message(6, "good"));
+    await drain(stub);
+    expect(io.modelCalls()).toBe(modelCalls);
+    expect(io.sent.at(-1)).toContain("What does 'word-2' mean?");
+    const after = (await stub.exportSnapshot())!;
+    expect(after.answerDrafts).toEqual(before.answerDrafts);
+    expect(after.reviewAttempts[0]!.answerDraftId).toBe(before.answerDrafts[0]!.id);
+  });
+
+  it("suppresses an unsent prompt during pause and delivers it after resumption", async () => {
+    const io = transport();
+    const stub = companion("pause-prepared");
+    await stub.importSnapshot(library(1));
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    await stub.enqueueTelegramUpdate(message(2, "/pause"));
+    await drain(stub);
+    expect(io.sent.some((text) => text.includes("What does"))).toBe(false);
+    await stub.enqueueTelegramUpdate(message(3, "/unpause", "2026-07-24T04:00:00Z"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("What does 'word-1' mean?");
+    await stub.enqueueTelegramUpdate(message(4, "definition one", "2026-07-24T04:00:00Z"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("Grade: Correct");
   });
 });
 

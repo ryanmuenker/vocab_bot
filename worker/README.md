@@ -115,13 +115,22 @@ provider failures are reported and left untouched. This sends no Telegram messag
 
 ## Telegram commands
 
-`/pause` suppresses automatic daily-review prompts and exits an active review
-without changing any card due time. An explicit `/review` still starts or
-resumes study. While paused, each valid vocabulary request moves the inactivity
-deadline ten minutes forward; after ten minutes without one, the pause expires
-and the next scheduled tick may prompt again. `/unpause` clears the deadline
-immediately. Directional tests remain explicit and are not stopped by pausing
-automatic reviews.
+`/pause` suspends an active review without exiting it: unfinished cards, Again
+retries, completed progress, and any answer awaiting an effort rating remain
+intact. Card due times do not change. Vocabulary requests are captured rather
+than treated as answers while the session is suspended.
+
+`/unpause` clears the automatic-review deadline and immediately replays the
+preserved question or pending rating. An explicit `/review` also resumes study,
+even while automatic prompts remain paused. Resumption merges newly due cards
+and eligible new vocabulary into the same session, preserving retry history
+and refreshing the displayed progress.
+
+While paused, each valid vocabulary request moves the inactivity deadline ten
+minutes forward. After ten minutes without one, the pause expires and the next
+scheduled tick resumes unfinished work, including before the normal review
+hour. `/endstudy` remains the explicit way to exit a session. Directional tests
+remain explicit and are not stopped by pausing automatic reviews.
 
 ## Development commands
 

@@ -99,7 +99,8 @@ const COMMAND_USAGE: Readonly<Record<StudyCommandName, string>> = {
   unpause: UNPAUSE_USAGE,
 };
 const PAUSED_REPLY =
-  "Automatic reviews paused. The pause ends 10 minutes after your last vocabulary request. " +
+  "Automatic reviews paused. Your unfinished review is preserved. " +
+  "The pause ends 10 minutes after your last vocabulary request. " +
   "Use /unpause to resume sooner.";
 const UNPAUSED_REPLY = "Automatic reviews resumed.";
 const ALREADY_UNPAUSED_REPLY = "Automatic reviews were already active.";
@@ -279,7 +280,11 @@ export class VocabularyCompanion extends DurableObject<Env> {
     ) {
       return "silent";
     }
-    if (this.store.localHour(now) < this.reviewHour && !this.store.overdueBacklog(now)) {
+    if (
+      mode !== StudyMode.REVIEW &&
+      this.store.localHour(now) < this.reviewHour &&
+      !this.store.overdueBacklog(now)
+    ) {
       return "silent";
     }
     const started = this.store.startReview(now);
@@ -646,10 +651,17 @@ export class VocabularyCompanion extends DurableObject<Env> {
       );
     }
     if (command.kind === "pause") {
-      if (
-        this.store.activeMode() === StudyMode.REVIEW &&
-        this.store.exitStudy(now) !== StudyMutationStatus.COMPLETED
-      ) {
+      try {
+        this.store.pauseReviews(now);
+        // A queued send must not reappear with stale text after a quick resume.
+        const suspended = rows(this.ctx.storage.sql.exec<{ id: number }>(
+          `SELECT e.id FROM inbox_events e
+           JOIN study_prompts p ON p.id = e.prepared_target_id
+           JOIN study_sessions s ON s.id = p.session_id
+           WHERE e.status = 'ready' AND s.status = 'interrupted'`,
+        ));
+        for (const event of suspended) this.completeDelivery(event.id);
+      } catch {
         return this.insertReadyEvent(
           dedupeKey,
           "telegram",
@@ -658,11 +670,23 @@ export class VocabularyCompanion extends DurableObject<Env> {
           null,
         );
       }
-      this.store.pauseReviews(now);
       return this.insertReadyEvent(dedupeKey, "telegram", PAUSED_REPLY, createdAt, null);
     }
     if (command.kind === "unpause") {
       const response = this.store.unpauseReviews(now) ? UNPAUSED_REPLY : ALREADY_UNPAUSED_REPLY;
+      if (this.store.activeMode() === StudyMode.REVIEW) {
+        const started = this.store.startReview(now);
+        const prompt = started.status === StudyStartStatus.RESUMED
+          ? this.prepareStudyPrompt(now)
+          : null;
+        return this.insertReadyEvent(
+          dedupeKey,
+          "telegram",
+          prompt === null ? REVIEW_ERROR_REPLY : `${response}\n\n${prompt.promptText}`,
+          createdAt,
+          prompt?.id ?? null,
+        );
+      }
       return this.insertReadyEvent(dedupeKey, "telegram", response, createdAt, null);
     }
     if (command.kind === "endstudy") {
@@ -798,6 +822,9 @@ export class VocabularyCompanion extends DurableObject<Env> {
     }
 
     const snapshot = this.store.snapshot(now);
+    if (snapshot?.status === StudySessionStatus.INTERRUPTED) {
+      return this.routeCapture(dedupeKey, input);
+    }
     const prompt = snapshot?.currentPrompt ?? null;
     if (snapshot !== null && prompt !== null && prompt.status === StudyPromptStatus.PREPARED) {
       const label = snapshot.mode === StudyMode.REVIEW ? "Review due." : "Test in progress.";
@@ -1142,10 +1169,21 @@ export class VocabularyCompanion extends DurableObject<Env> {
   private prepareStudyPrompt(now: Date): StudyPromptSnapshot | null {
     const plan = this.store.currentPromptPlan(now);
     if (plan === null) return null;
-    if (plan.snapshot.currentPrompt !== null) return plan.snapshot.currentPrompt;
+    if (plan.snapshot.currentPrompt?.status === StudyPromptStatus.ANSWERED) {
+      const context = this.store.currentAnswerContext();
+      if (context === null || context.draft === null) return null;
+      return {
+        ...plan.snapshot.currentPrompt,
+        promptText: formatStudyEvaluation(context, allowedRatings(context.draft.evaluation.grade)),
+      };
+    }
     const text = formatStudyPrompt(plan.context, plan.snapshot, {
       dueBacklog: Math.max(plan.snapshot.progress.total - plan.snapshot.progress.completed, 0),
     });
+    // Keep the immutable prompt and retry identity; refresh only its outbound progress.
+    if (plan.snapshot.currentPrompt !== null) {
+      return { ...plan.snapshot.currentPrompt, promptText: text };
+    }
     return this.store.prepareCurrentPrompt(plan.promptKey, text, now);
   }
 
@@ -1533,7 +1571,9 @@ export class VocabularyCompanion extends DurableObject<Env> {
   private deliveryTargetActive(promptId: number): boolean {
     const target = rows(
       this.ctx.storage.sql.exec<{ status: StudyPromptStatus }>(
-        "SELECT status FROM study_prompts WHERE id = ?",
+        `SELECT p.status FROM study_prompts p
+         JOIN study_sessions s ON s.id = p.session_id
+         WHERE p.id = ? AND s.status = 'active'`,
         promptId,
       ),
     )[0];
