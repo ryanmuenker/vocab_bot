@@ -140,6 +140,7 @@ interface Transport {
   readonly waitForPhoto: () => Promise<void>;
   readonly releaseWikimedia: () => void;
   readonly textFailureCalls: Set<number>;
+  photoGate: Promise<void> | null;
   telegramFailAfterCall: number | null;
   telegramFails: boolean;
   modelStatus: number;
@@ -202,6 +203,7 @@ function transport(): Transport {
     waitForWikimedia: () => wikimediaStarted,
     waitForPhoto: () => photoStarted,
     textFailureCalls: new Set<number>(),
+    photoGate: null,
     telegramFails: false,
     telegramFailAfterCall: null,
     modelStatus: 200,
@@ -327,6 +329,7 @@ function transport(): Transport {
         photoCalls += 1;
         sequence.push("photo");
         resolvePhotoStarted();
+        if (state.photoGate !== null) await state.photoGate;
         if (state.telegramPhotoMode === "fetch-reject") {
           throw new TypeError("Telegram unavailable");
         }
@@ -762,6 +765,59 @@ describe("VocabularyCompanion optional photo delivery", () => {
         await drain(stub);
         expect(io.photos).toHaveLength(2);
       }
+    },
+  );
+
+  it.each(["success", "api-reject"] as const)(
+    "finishes the previous image before delaying the next review prompt (%s)",
+    async (photoMode) => {
+      const io = transport();
+      io.definitionVisual = PROVIDER_VISUAL;
+      io.wikimediaMode = "success";
+      const stub = companion(`study-photo-order-${photoMode}`);
+      const promptStatus = () => runInDurableObject(stub, (_instance, state) =>
+        state.storage.sql.exec<{ status: string }>(
+          "SELECT status FROM study_prompts ORDER BY id DESC LIMIT 1",
+        ).one().status
+      );
+      await stub.enqueueTelegramUpdate(message(1, "Street"));
+      await drain(stub);
+      await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+      await stub.enqueueTelegramUpdate(message(2, "/review", "2030-07-23T04:01:00Z"));
+      await drain(stub);
+
+      io.telegramPhotoMode = photoMode;
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      io.sequence.length = 0;
+      let releasePhoto!: () => void;
+      io.photoGate = new Promise<void>((resolve) => { releasePhoto = resolve; });
+      await stub.enqueueTelegramUpdate(message(3, "idk", "2030-07-23T04:02:00Z"));
+      const feedbackAlarm = runDurableObjectAlarm(stub);
+      await vi.waitFor(() => expect(io.photoCalls()).toBe(2));
+      expect(io.sent.at(-1)).not.toContain("What does 'Street' mean?");
+      const photoReleasedAt = Date.now();
+      releasePhoto();
+      expect(await feedbackAlarm).toBe(true);
+
+      expect(io.sent.at(-1)).toContain("Grade: Incorrect");
+      expect(io.sent.at(-1)).not.toContain("What does 'Street' mean?");
+      expect(io.sequence).toEqual(photoMode === "success" ? ["text", "photo"] : ["text", "photo", "photo"]);
+      expect(await promptStatus()).toBe("prepared");
+      const resumeAt = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+      expect(resumeAt).toBeGreaterThanOrEqual(photoReleasedAt + 1_500);
+
+      // Restart and a failed next-question send must not replay the reveal or image.
+      const photoCalls = io.photoCalls();
+      await evictDurableObject(stub);
+      io.telegramFails = true;
+      expect(await runDurableObjectAlarm(stub)).toBe(true);
+      expect(await promptStatus()).toBe("prepared");
+      io.telegramFails = false;
+      await drain(stub);
+      expect(io.sent.at(-1)).toContain("What does 'Street' mean?");
+      expect(io.sent.at(-1)).not.toContain("Grade: Incorrect");
+      expect(io.photoCalls()).toBe(photoCalls);
+      expect(await promptStatus()).toBe("delivered");
     },
   );
 

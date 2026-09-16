@@ -78,12 +78,20 @@ tiny images and extreme aspect ratios. Metadata screening and model judgment
 reduce mismatches but cannot guarantee correctness or eliminate mislabeled-file
 risk.
 
-Image enrichment is optional and at-most-once. The text inbox event completes
+For newly saved entries, image enrichment is optional and at-most-once. The text inbox event completes
 before bounded background catalogue searches, image selection, and a Telegram
 `sendPhoto` attempt. Lookup/model failure, missing metadata, wrong-sense results,
 photo rejection, or a restart silently omits the image. None can retry or alter the definition, card
 state, inbox result, or later definition delivery. Already-saved requests never
 look up or resend an image.
+
+When an incorrect study answer automatically advances and has a saved image
+intent, delivery is ordered as feedback, optional image, then the next question
+in a separate message after a 1.5-second pause. The pause starts after the image
+attempt finishes, including any cached-file fallback. Image failure does not
+block the next question, which becomes answerable only after its text is sent.
+The persisted text cursor prevents a retry or restart from replaying the reveal
+or its image. Answers without an image intent keep their existing delivery flow.
 
 Approved images and Telegram file IDs are persisted and reused after study
 answers. Persisted-image delivery revalidates the stored selected sense and

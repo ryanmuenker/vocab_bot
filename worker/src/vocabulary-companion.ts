@@ -111,6 +111,7 @@ const REVERSE_INCORRECT_FEEDBACK = "That does not exactly match the saved entry.
 const DEFAULT_REVIEW_HOUR = 12;
 const SEND_RETRY_DELAYS_SECONDS = [2, 4, 8, 16, 32, 60, 120, 300, 300, 300] as const;
 const ACTIONABLE_ALARM_DELAY_MS = 1_000;
+const NEXT_REVIEW_PROMPT_DELAY_MS = 1_500;
 
 type InboxStatus = "pending" | "waiting" | "ready" | "completed" | "failed";
 type InboxKind = "telegram" | "daily_review";
@@ -1079,16 +1080,19 @@ export class VocabularyCompanion extends DurableObject<Env> {
       return { text: STALE_PROMPT_REPLY, promptId: null, photoEntryId: null };
     }
     const choices = allowedRatings(persisted.draft.evaluation.grade);
+    const photoEntryId = this.store.getEntryImage(persisted.entry.id) === null
+      ? null
+      : persisted.entry.id;
     if (persisted.draft.evaluation.grade === EvaluationGrade.INCORRECT) {
       return {
         ...this.settleStudyStep(persisted, "again", now),
-        photoEntryId: persisted.entry.id,
+        photoEntryId,
       };
     }
     return {
       text: formatStudyEvaluation(persisted, choices),
       promptId: persisted.prompt.id,
-      photoEntryId: persisted.entry.id,
+      photoEntryId,
     };
   }
 
@@ -1214,7 +1218,24 @@ export class VocabularyCompanion extends DurableObject<Env> {
       this.completeDelivery(event.id);
       return false;
     }
-    const chunks = splitTelegramMessage(event.response_text);
+    let chunks: string[] | undefined;
+    let photoAfterChunk: number | null = null;
+    if (event.photo_entry_id !== null && event.prepared_target_id !== null) {
+      const prompt = rows(this.ctx.storage.sql.exec<{ prompt_text: string }>(
+        "SELECT prompt_text FROM study_prompts WHERE id = ?",
+        event.prepared_target_id,
+      ))[0];
+      // Automatic "Again" feedback carries the following question. Give its
+      // reveal and image their own turn, without making that question answerable.
+      if (prompt !== undefined && event.response_text.endsWith(`\n\n${prompt.prompt_text}`)) {
+        chunks = splitTelegramMessage(
+          event.response_text.slice(0, -(prompt.prompt_text.length + 2)),
+        );
+        photoAfterChunk = chunks.length;
+        chunks.push(...splitTelegramMessage(prompt.prompt_text));
+      }
+    }
+    chunks ??= splitTelegramMessage(event.response_text);
     if (event.response_text === "" || event.next_chunk_index >= chunks.length) {
       this.completeDelivery(event.id);
       return false;
@@ -1237,6 +1258,16 @@ export class VocabularyCompanion extends DurableObject<Env> {
           timestamp(),
           event.id,
         ));
+        if (next === photoAfterChunk) {
+          // Persist the text cursor before optional work: neither the reveal nor
+          // its photo is replayed if the next question needs a retry or restart.
+          await this.deliverEventPhoto(event);
+          rows(this.ctx.storage.sql.exec(
+            "UPDATE inbox_events SET updated_at = ? WHERE id = ? AND status = 'ready'",
+            timestamp(),
+            event.id,
+          ));
+        }
         await this.rescheduleIfActionable();
         return false;
       }
@@ -1282,21 +1313,28 @@ export class VocabularyCompanion extends DurableObject<Env> {
     }
 
     if (!finalTextDelivered) return false;
-    let photoRequest: PhotoDeliveryRequest | null = null;
+    this.completeDelivery(event.id);
+    if (photoAfterChunk === null) {
+      this.ctx.waitUntil(this.deliverEventPhoto(event));
+    }
+    return false;
+  }
+
+  private async deliverEventPhoto(event: InboxRow): Promise<void> {
+    let photoRequest: PhotoDeliveryRequest | null;
     try {
       photoRequest = this.photoDeliveryRequest(event);
     } catch {
       this.logOptionalPhotoFailure(event.id, "intent", "invalid");
+      return;
     }
-    this.completeDelivery(event.id);
     if (photoRequest !== null) {
       try {
-        this.ctx.waitUntil(this.deliverOptionalPhoto(photoRequest));
+        await this.deliverOptionalPhoto(photoRequest);
       } catch {
         this.logOptionalPhotoFailure(event.id, "lifecycle", "rejected");
       }
     }
-    return false;
   }
 
   private photoDeliveryRequest(event: InboxRow): PhotoDeliveryRequest | null {
@@ -1586,8 +1624,12 @@ export class VocabularyCompanion extends DurableObject<Env> {
 
   private async rescheduleIfActionable(): Promise<void> {
     const event = rows(
-      this.ctx.storage.sql.exec<Pick<InboxRow, "status" | "attempt_count" | "updated_at">>(
-        `SELECT status, attempt_count, updated_at FROM inbox_events
+      this.ctx.storage.sql.exec<Pick<InboxRow,
+        "status" | "attempt_count" | "updated_at" | "photo_entry_id" |
+        "prepared_target_id" | "next_chunk_index"
+      >>(
+        `SELECT status, attempt_count, updated_at, photo_entry_id,
+                prepared_target_id, next_chunk_index FROM inbox_events
          WHERE status IN ('pending', 'ready')
          ORDER BY id LIMIT 1`,
       ),
@@ -1595,6 +1637,17 @@ export class VocabularyCompanion extends DurableObject<Env> {
     if (event === undefined) return;
 
     let scheduledAt = Date.now() + ACTIONABLE_ALARM_DELAY_MS;
+    if (
+      event.status === "ready" &&
+      event.photo_entry_id !== null &&
+      event.prepared_target_id !== null &&
+      event.next_chunk_index > 0
+    ) {
+      scheduledAt = Math.max(
+        scheduledAt,
+        Date.parse(event.updated_at) + NEXT_REVIEW_PROMPT_DELAY_MS,
+      );
+    }
     if (event.status === "ready" && event.attempt_count > 0) {
       const delay = SEND_RETRY_DELAYS_SECONDS[event.attempt_count - 1];
       const retryAt = Date.parse(event.updated_at) + (delay ?? 0) * 1_000;
