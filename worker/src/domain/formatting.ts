@@ -175,6 +175,11 @@ export function formatStudyEvaluationResult(context: StudyAnswerContext): string
   );
 }
 
+/** The learner's next action, sent separately when an image follows the reveal. */
+export function formatStudyEffortChoices(choices: readonly ReviewRating[]): string {
+  return choices.length === 0 ? "" : `Choose effort: ${choices.map(titleCase).join(" or ")}.`;
+}
+
 export function formatStudyEvaluation(
   context: StudyAnswerContext,
   choices: readonly ReviewRating[],
@@ -183,7 +188,7 @@ export function formatStudyEvaluation(
   if (choices.length === 0) {
     return result;
   }
-  return `${result}\n\nChoose effort: ${choices.map(titleCase).join(" or ")}.`;
+  return `${result}\n\n${formatStudyEffortChoices(choices)}`;
 }
 
 /**

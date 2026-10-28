@@ -4,6 +4,7 @@ import {
   formatDirectionalTotals,
   formatEntry,
   formatHint,
+  formatStudyEffortChoices,
   formatStudyEvaluation,
   formatStudyEvaluationResult,
   formatStudyPrompt,
@@ -54,6 +55,7 @@ import { ImageSearchAdapter } from "./integrations/image-search";
 import type { ImageLookupRequest, PhotoCandidate } from "./integrations/image-types";
 import {
   initializeSchema,
+  migrateEntryApostrophes,
   migrateInboxPhotoEntry,
   migrateInboxVisualIntent,
 } from "./storage/schema";
@@ -234,6 +236,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
       initializeSchema(this.ctx.storage.sql);
       migrateInboxVisualIntent(this.ctx.storage.sql);
       migrateInboxPhotoEntry(this.ctx.storage.sql);
+      migrateEntryApostrophes(this.ctx.storage.sql);
       this.store.runReverseCardCapMaintenance();
     });
   }
@@ -1221,18 +1224,28 @@ export class VocabularyCompanion extends DurableObject<Env> {
     let chunks: string[] | undefined;
     let photoAfterChunk: number | null = null;
     if (event.photo_entry_id !== null && event.prepared_target_id !== null) {
-      const prompt = rows(this.ctx.storage.sql.exec<{ prompt_text: string }>(
-        "SELECT prompt_text FROM study_prompts WHERE id = ?",
+      const prompt = rows(this.ctx.storage.sql.exec<{
+        prompt_text: string;
+        evaluator_grade: EvaluationGrade | null;
+      }>(
+        `SELECT p.prompt_text, d.evaluator_grade FROM study_prompts p
+         LEFT JOIN answer_drafts d ON d.prompt_id = p.id
+         WHERE p.id = ?`,
         event.prepared_target_id,
       ))[0];
-      // Automatic "Again" feedback carries the following question. Give its
-      // reveal and image their own turn, without making that question answerable.
-      if (prompt !== undefined && event.response_text.endsWith(`\n\n${prompt.prompt_text}`)) {
-        chunks = splitTelegramMessage(
-          event.response_text.slice(0, -(prompt.prompt_text.length + 2)),
-        );
-        photoAfterChunk = chunks.length;
-        chunks.push(...splitTelegramMessage(prompt.prompt_text));
+      // Both an automatic next question and effort choices belong after the
+      // reveal's image. Keep the full response stable for receipts and retries.
+      if (prompt !== undefined) {
+        const continuation = prompt.evaluator_grade === null
+          ? prompt.prompt_text
+          : formatStudyEffortChoices(allowedRatings(prompt.evaluator_grade));
+        if (continuation !== "" && event.response_text.endsWith(`\n\n${continuation}`)) {
+          chunks = splitTelegramMessage(
+            event.response_text.slice(0, -(continuation.length + 2)),
+          );
+          photoAfterChunk = chunks.length;
+          chunks.push(...splitTelegramMessage(continuation));
+        }
       }
     }
     chunks ??= splitTelegramMessage(event.response_text);
@@ -1594,16 +1607,22 @@ export class VocabularyCompanion extends DurableObject<Env> {
     )[0] ?? null;
   }
 
+  /**
+   * The first text chunk carries the grade and feedback; once it is sent the
+   * user has seen the evaluation, even while its image and effort choices are
+   * still in flight.
+   */
   private latestTargetWasDelivered(promptId: number): boolean {
     const latest = rows(
-      this.ctx.storage.sql.exec<{ status: InboxStatus }>(
-        `SELECT status FROM inbox_events
+      this.ctx.storage.sql.exec<{ status: InboxStatus; next_chunk_index: number }>(
+        `SELECT status, next_chunk_index FROM inbox_events
          WHERE prepared_target_id = ?
          ORDER BY id DESC LIMIT 1`,
         promptId,
       ),
     )[0];
-    return latest?.status === "completed";
+    return latest?.status === "completed" ||
+      (latest?.status === "ready" && latest.next_chunk_index > 0);
   }
 
   private deliveryTargetActive(promptId: number): boolean {

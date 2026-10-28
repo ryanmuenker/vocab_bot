@@ -31,6 +31,8 @@ _MAX_ENTRY_TEXT = 500
 MAX_PART_OF_SPEECH_LENGTH = 50
 MAX_SENSE_TEXT_LENGTH = 500
 MAX_SOURCE_CONTEXT_LENGTH = 2000
+# Phone keyboards substitute typographic apostrophes; "it’s" and "it's" are one entry.
+_APOSTROPHE_FOLD = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
 
 
 def normalize_entry_text(text: str) -> NormalizedEntryText:
@@ -39,7 +41,7 @@ def normalize_entry_text(text: str) -> NormalizedEntryText:
         return NormalizedEntryText(EntryTextStatus.EMPTY)
     if len(display_text) > _MAX_ENTRY_TEXT:
         return NormalizedEntryText(EntryTextStatus.TOO_LONG)
-    normalized_text = " ".join(display_text.split()).casefold()
+    normalized_text = " ".join(display_text.split()).translate(_APOSTROPHE_FOLD).casefold()
     return NormalizedEntryText(
         EntryTextStatus.VALID,
         display_text=display_text,

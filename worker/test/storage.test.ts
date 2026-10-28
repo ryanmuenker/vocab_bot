@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   CaptureStatus,
@@ -15,8 +15,20 @@ import {
   StudyStartStatus,
 } from "../src/domain/models";
 import type { Evaluation, FinalizeResult, SenseCard, StudyPromptSnapshot } from "../src/domain/models";
-import { initializeSchema, migrateInboxVisualIntent } from "../src/storage/schema";
+import {
+  initializeSchema,
+  migrateEntryApostrophes,
+  migrateInboxVisualIntent,
+} from "../src/storage/schema";
 import { VocabularyStore, localMidnightUtc } from "../src/storage/vocabulary-store";
+
+// Review queues are shuffled; an identity shuffle keeps selection priority assertable.
+beforeEach(() => {
+  vi.spyOn(Math, "random").mockReturnValue(0.999999);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 const CARD: SenseCard = {
   partOfSpeech: "noun",
@@ -356,6 +368,46 @@ describe("VocabularyStore capture", () => {
   });
 });
 
+describe("apostrophe folding", () => {
+  it("treats typographic and straight apostrophes as one entry for capture and deletion", async () => {
+    await runInDurableObject(stub(), (_instance, state) => {
+      const store = new VocabularyStore(state.storage, "UTC");
+      expect(store.captureEntry("It’s", [CARD]).status).toBe(CaptureStatus.SAVED);
+      expect(store.captureEntry("it's", [CARD]).status).toBe(CaptureStatus.ALREADY_EXISTS);
+      expect(store.getEntry("IT‘S")?.displayText).toBe("It’s");
+
+      const result = store.deleteEntries(["it's"]);
+      expect(result.deleted.map(({ displayText }) => displayText)).toEqual(["It’s"]);
+      expect(rows(state.storage, "SELECT id FROM vocabulary_entries")).toHaveLength(0);
+    });
+  });
+
+  it("rekeys legacy curly keys and leaves pre-existing duplicate pairs intact", async () => {
+    await runInDurableObject(stub(), (_instance, state) => {
+      const store = new VocabularyStore(state.storage, "UTC");
+      store.captureEntry("don't", [CARD]);
+      store.captureEntry("can't", [CARD]);
+      store.captureEntry("won't", [CARD]);
+      // Simulate rows written before folding: "can’t" alone, "don’t" twinned with "don't".
+      rows(state.storage, "UPDATE vocabulary_entries SET normalized_text = 'can’t' WHERE id = 2");
+      rows(
+        state.storage,
+        `INSERT INTO vocabulary_entries (display_text, normalized_text, date_added)
+         VALUES ('Don’t', 'don’t', '2026-07-20T00:00:00Z')`,
+      );
+
+      migrateEntryApostrophes(state.storage.sql);
+      migrateEntryApostrophes(state.storage.sql);
+
+      expect(rows<{ normalized_text: string }>(
+        state.storage,
+        "SELECT normalized_text FROM vocabulary_entries ORDER BY id",
+      ).map(({ normalized_text }) => normalized_text)).toEqual(["don't", "can't", "won't", "don’t"]);
+      expect(store.getEntry("can’t")?.id).toBe(2);
+    });
+  });
+});
+
 describe("VocabularyStore deletion", () => {
   it("deletes complete aggregates while preserving and advancing unrelated session work", async () => {
     await runInDurableObject(stub(), (_instance, state) => {
@@ -495,6 +547,16 @@ describe("VocabularyStore selection", () => {
       );
       const second = store.startReview(new Date("2026-07-20T11:00:00Z"));
       expect(second.snapshot!.queue.map((item) => item.card.id)).toEqual(expectedCardIds);
+    });
+  });
+
+  it("shuffles the selected review cards instead of presenting them in capture order", async () => {
+    await runInDurableObject(stub(), (_instance, state) => {
+      // random() = 0 swaps each tail element with the head: [1..n] -> [2, 3, ..., n, 1].
+      const store = new VocabularyStore(state.storage, "UTC", () => 0);
+      seedEntries(store, 4);
+      const started = store.startReview(new Date("2026-07-20T10:00:00Z"));
+      expect(started.snapshot!.queue.map((item) => item.card.id)).toEqual([3, 5, 7, 1]);
     });
   });
 

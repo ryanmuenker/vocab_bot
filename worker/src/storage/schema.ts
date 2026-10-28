@@ -1,3 +1,5 @@
+import { foldApostrophes } from "../domain/normalization";
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS vocabulary_entries (
   id INTEGER PRIMARY KEY,
@@ -502,6 +504,37 @@ export function migrateInboxPhotoEntry(sql: SqlStorage): void {
      VALUES (?, ?)`,
     INBOX_PHOTO_ENTRY_MIGRATION,
     new Date().toISOString().replace(/\.000Z$/u, "Z"),
+  ));
+}
+
+/**
+ * Rekey entries captured before apostrophe folding. Runs on every start and is
+ * idempotent. A curly key whose straight form already exists is a duplicate
+ * pair; it keeps its key so neither aggregate is silently merged or lost.
+ */
+export function migrateEntryApostrophes(sql: SqlStorage): void {
+  const rows = Array.from(sql.exec<{ id: number; normalized_text: string }>(
+    `SELECT id, normalized_text FROM vocabulary_entries
+     WHERE normalized_text LIKE '%‘%' OR normalized_text LIKE '%’%' OR normalized_text LIKE '%ʼ%'
+     ORDER BY id`,
+  ));
+  for (const row of rows) {
+    const folded = foldApostrophes(row.normalized_text);
+    const taken = Array.from(sql.exec(
+      "SELECT 1 FROM vocabulary_entries WHERE normalized_text = ?",
+      folded,
+    )).length > 0;
+    if (taken) continue;
+    Array.from(sql.exec(
+      "UPDATE vocabulary_entries SET normalized_text = ? WHERE id = ?",
+      folded,
+      row.id,
+    ));
+  }
+  Array.from(sql.exec(
+    `UPDATE inbox_events
+     SET normalized_key = REPLACE(REPLACE(REPLACE(normalized_key, '‘', ''''), '’', ''''), 'ʼ', '''')
+     WHERE normalized_key LIKE '%‘%' OR normalized_key LIKE '%’%' OR normalized_key LIKE '%ʼ%'`,
   ));
 }
 

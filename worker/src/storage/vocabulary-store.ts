@@ -534,7 +534,17 @@ export class VocabularyStore {
   constructor(
     private readonly storage: DurableObjectStorage,
     private readonly timeZone = "Asia/Kuala_Lumpur",
+    private readonly random: () => number = Math.random,
   ) {}
+
+  /** Fisher–Yates in place; selection decides *which* cards, never their order. */
+  private shuffle<T>(items: T[]): T[] {
+    for (let i = items.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(this.random() * (i + 1));
+      [items[i], items[j]] = [items[j]!, items[i]!];
+    }
+    return items;
+  }
 
   private get sql(): SqlStorage {
     return this.storage.sql;
@@ -1197,10 +1207,10 @@ export class VocabularyStore {
         const carryover = this.carryoverCards(today);
         const excludedIds = new Set(carryover.cards.map((card) => card.id));
         const excludedEntryIds = new Set(carryover.cards.map((card) => card.entryId));
-        const cards = [
+        const cards = this.shuffle([
           ...carryover.cards,
           ...this.selectCards(now, { excludedIds, excludedEntryIds, distinctEntries: true }),
-        ];
+        ]);
         if (cards.length === 0) {
           return { status: StudyStartStatus.EMPTY, snapshot: null, availableCount: 0 };
         }
@@ -2487,8 +2497,10 @@ export class VocabularyStore {
 
     const ordered: Placement[] = [];
     if (pinnedQueueId !== null) ordered.push({ queueId: pinnedQueueId });
-    for (const [, placement] of dueItems) ordered.push(placement);
-    for (const [, placement] of newItems) ordered.push(placement);
+    const unpinned: Placement[] = [];
+    for (const [, placement] of dueItems) unpinned.push(placement);
+    for (const [, placement] of newItems) unpinned.push(placement);
+    ordered.push(...this.shuffle(unpinned));
 
     const completedQueueIds = all(
       this.sql.exec<{ id: number }>(

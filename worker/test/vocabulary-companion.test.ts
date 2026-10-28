@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   DESIRED_RETENTION,
@@ -390,6 +390,11 @@ function companion(name: string) {
   return env.VOCABULARY.getByName(`${name}-${crypto.randomUUID()}`);
 }
 
+// Review queues are shuffled; an identity shuffle keeps prompt order assertable.
+beforeEach(() => {
+  vi.spyOn(Math, "random").mockReturnValue(0.999999);
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -751,6 +756,7 @@ describe("VocabularyCompanion optional photo delivery", () => {
       await drain(stub);
       expect(io.sent.at(-1)).toContain("What does 'Street' mean?");
       expect(io.photos).toHaveLength(1);
+      io.sequence.length = 0;
 
       await stub.enqueueTelegramUpdate(
         message(3, "an object beside a street", "2030-07-23T04:02:00Z"),
@@ -761,12 +767,99 @@ describe("VocabularyCompanion optional photo delivery", () => {
       expect(io.wikimediaCalls()).toBe(1);
 
       if (rating !== null) {
+        expect(io.sequence).toEqual(["text", "photo", "text"]);
+        expect(io.sent.at(-2)).toContain(`Grade: ${grade === "correct" ? "Correct" : "Partial"}`);
+        expect(io.sent.at(-2)).not.toContain("Choose effort:");
+        expect(io.sent.at(-1)).toMatch(/^Choose effort:/u);
+        expect(io.sent.at(-1)).toContain(rating);
+        expect(io.sent.at(-1)).not.toContain("Grade:");
         await stub.enqueueTelegramUpdate(message(4, rating, "2030-07-23T04:03:00Z"));
         await drain(stub);
         expect(io.photos).toHaveLength(2);
       }
     },
   );
+
+  it("keeps effort choices last after a slow rejected image and a retried choice message", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "success";
+    const stub = companion("study-effort-after-image-failure");
+    await stub.enqueueTelegramUpdate(message(1, "Street"));
+    await drain(stub);
+    await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+    await stub.enqueueTelegramUpdate(message(2, "/review", "2030-07-23T04:01:00Z"));
+    await drain(stub);
+
+    io.telegramPhotoMode = "api-reject";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let releasePhoto!: () => void;
+    io.photoGate = new Promise<void>((resolve) => { releasePhoto = resolve; });
+    await stub.enqueueTelegramUpdate(
+      message(3, "an object beside a street", "2030-07-23T04:02:00Z"),
+    );
+    const feedbackAlarm = runDurableObjectAlarm(stub);
+    await vi.waitFor(() => expect(io.photoCalls()).toBe(2));
+    expect(io.sent.at(-1)).toContain("Grade: Correct");
+    expect(io.sent.at(-1)).not.toContain("Choose effort:");
+    releasePhoto();
+    expect(await feedbackAlarm).toBe(true);
+    expect(io.photoCalls()).toBe(3);
+    expect(io.sent.at(-1)).not.toContain("Choose effort:");
+
+    io.telegramFails = true;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await evictDurableObject(stub);
+    io.telegramFails = false;
+    await drain(stub);
+    expect(io.sent.at(-1)).toMatch(/^Choose effort:/u);
+    expect(io.sent.at(-1)).not.toContain("Grade:");
+    expect(io.sent.filter((text) => text.includes("Grade: Correct"))).toHaveLength(1);
+    expect(io.photoCalls()).toBe(3);
+
+    await stub.enqueueTelegramUpdate(message(4, "Good", "2030-07-23T04:03:00Z"));
+    await drain(stub);
+    expect((await stub.exportSnapshot())?.reviewAttempts).toMatchObject([
+      { rating: "good", evaluatorGrade: "correct" },
+    ]);
+  });
+
+  it("accepts a rating sent after the grade arrives but before the image and effort choices", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "success";
+    const stub = companion("study-rating-mid-reveal");
+    await stub.enqueueTelegramUpdate(message(1, "Street"));
+    await drain(stub);
+    await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+    await stub.enqueueTelegramUpdate(message(2, "/review", "2030-07-23T04:01:00Z"));
+    await drain(stub);
+
+    let releasePhoto!: () => void;
+    io.photoGate = new Promise<void>((resolve) => { releasePhoto = resolve; });
+    await stub.enqueueTelegramUpdate(
+      message(3, "an object beside a street", "2030-07-23T04:02:00Z"),
+    );
+    const feedbackAlarm = runDurableObjectAlarm(stub);
+    await vi.waitFor(() => expect(io.photoCalls()).toBe(2));
+    expect(io.sent.at(-1)).toContain("Grade: Correct");
+
+    // The user has read the grade and answers while the image is still uploading.
+    await stub.enqueueTelegramUpdate(message(4, "good", "2030-07-23T04:02:01Z"));
+    releasePhoto();
+    await feedbackAlarm;
+    await drain(stub);
+
+    const rated = io.sent.findIndex((text) => text.includes("Rated: Good"));
+    expect(rated).toBeGreaterThan(-1);
+    expect(io.sent.slice(rated).some((text) => /^Choose effort:/u.test(text))).toBe(false);
+
+    expect(io.sent.some((text) => text.includes("was not delivered"))).toBe(false);
+    expect(io.sent.filter((text) => text.includes("Grade: Correct"))).toHaveLength(1);
+    expect((await stub.exportSnapshot())?.reviewAttempts).toMatchObject([
+      { rating: "good", evaluatorGrade: "correct" },
+    ]);
+  });
 
   it.each(["success", "api-reject"] as const)(
     "finishes the previous image before delaying the next review prompt (%s)",

@@ -19,6 +19,8 @@ const PYTHON_WHITESPACE_EDGES = new RegExp(
   "gu",
 );
 const PYTHON_WHITESPACE_RUN = new RegExp(`${PYTHON_WHITESPACE_CLASS}+`, "gu");
+// Phone keyboards substitute typographic apostrophes; "it’s" and "it's" are one entry.
+const APOSTROPHE_VARIANTS = /[\u2018\u2019\u02BC]/gu;
 const PYTHON_LINE_BOUNDARY = /\r\n|[\n\r\v\f\u001c-\u001e\u0085\u2028\u2029]/u;
 
 export type SenseCardsValidation =
@@ -55,6 +57,10 @@ export function caseFold(text: string): string {
   return result;
 }
 
+export function foldApostrophes(text: string): string {
+  return text.replace(APOSTROPHE_VARIANTS, "'");
+}
+
 export function normalizeEntryText(text: string): NormalizedEntryText {
   const displayText = trimPythonWhitespace(text.normalize("NFKC"));
   if (displayText.length === 0) {
@@ -66,7 +72,7 @@ export function normalizeEntryText(text: string): NormalizedEntryText {
   return {
     status: EntryTextStatus.VALID,
     displayText,
-    normalizedText: caseFold(collapsePythonWhitespace(displayText)),
+    normalizedText: caseFold(foldApostrophes(collapsePythonWhitespace(displayText))),
   };
 }
 

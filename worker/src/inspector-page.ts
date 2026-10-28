@@ -87,11 +87,11 @@ function days(value){return value===null?"—":value.toFixed(1)+" d"}
 function firstDue(entry){var values=entry.cards.map(function(card){return card.effectiveDueAt}).sort();return values[0]||null}
 function filteredEntries(){
   if(data===null)return [];
-  var query=byId("search").value.trim().toLocaleLowerCase();
+  var query=byId("search").value.trim().toLocaleLowerCase().replace(/[\u2018\u2019\u02BC]/g,"'");
   var values=data.entries.filter(function(entry){
     if(filter!=="all"&&(filter==="due"?!entry.due:entry.status!==filter))return false;
     if(!query)return true;
-    return entry.normalizedText.includes(query)||entry.senses.some(function(sense){return sense.definition.toLocaleLowerCase().includes(query)||sense.partOfSpeech.toLocaleLowerCase().includes(query)});
+    return entry.normalizedText.replace(/[\u2018\u2019\u02BC]/g,"'").includes(query)||entry.senses.some(function(sense){return sense.definition.toLocaleLowerCase().includes(query)||sense.partOfSpeech.toLocaleLowerCase().includes(query)});
   });
   values.sort(function(left,right){
     if(sort==="alphabetical")return left.normalizedText.localeCompare(right.normalizedText);

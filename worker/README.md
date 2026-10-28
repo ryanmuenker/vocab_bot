@@ -19,9 +19,11 @@ The Worker implementation under `worker/src/` is the production source of truth.
 
 The three diverse reverse definitions are retained, but introduced breadth-first:
 eligible words with no introduced reverse definition come before words with one,
-which come before words with two. Creation order breaks ties. This applies to
-daily review's unseen sibling lane and to `/test reverse`; rollover preserves
-the same ordering for new cards.
+which come before words with two. Creation order breaks ties. This decides which
+cards daily review's unseen sibling lane and `/test reverse` select. Daily review
+then presents its selected cards in shuffled order, reshuffling at rollover or
+resume while keeping any in-flight question first, so queue position never hints
+at a meaning.
 
 An additional reverse definition waits at least seven local-calendar days after
 the previous definition's admission or first review, whichever was later.
@@ -92,6 +94,12 @@ attempt finishes, including any cached-file fallback. Image failure does not
 block the next question, which becomes answerable only after its text is sent.
 The persisted text cursor prevents a retry or restart from replaying the reveal
 or its image. Answers without an image intent keep their existing delivery flow.
+
+Correct and partial answers with a saved image intent follow the same ordering:
+feedback, optional image, then a separate “Choose effort” message after the
+pause. Effort choices stay below the image and remain deliverable if the image
+fails. A rating is accepted once the feedback text is delivered, even while the
+image or effort choices are still in flight; the unsent choices are then dropped.
 
 Approved images and Telegram file IDs are persisted and reused after study
 answers. Persisted-image delivery revalidates the stored selected sense and
@@ -221,6 +229,9 @@ curl -X POST https://<worker-host>/admin/fix-entry \
 The entry's display and normalized text are replaced with the canonical
 normalization of the corrected text; senses, cards, and audit history are
 untouched. Unknown ids answer `404`; a normalized-text collision answers `409`.
+Canonical normalization folds typographic apostrophes (‘ ’ ʼ) to `'`, so
+`It’s` and `it's` are the same entry. Startup rekeys older curly-apostrophe
+entries unless their straight-apostrophe twin already exists.
 
 To permanently remove one or more entries by exact normalized text:
 
