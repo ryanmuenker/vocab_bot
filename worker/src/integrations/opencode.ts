@@ -512,7 +512,7 @@ export class OpenCodeAdapter {
     ],
     maxTokens: number,
   ): Promise<ChatResult> {
-    const responsesApi = this.config.model === "gpt-5.6-luna" ||
+    const responsesApi = this.config.model === "gpt-6-luna" ||
       this.config.model === "grok-4.5" ||
       this.config.model === "muse-spark-1.2-contributor";
     const requestBody = responsesApi

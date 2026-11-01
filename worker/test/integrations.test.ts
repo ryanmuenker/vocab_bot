@@ -202,10 +202,10 @@ describe("OpenCodeAdapter", () => {
     });
   });
 
-  it.each(["model", "gpt-5.6-luna"])(
+  it.each(["model", "gpt-6-luna"])(
     "submits actual candidate images and bounded metadata for selection using %s",
     async (model) => {
-      const responsesApi = model === "gpt-5.6-luna";
+      const responsesApi = model === "gpt-6-luna";
       const fetchMock = vi.fn().mockResolvedValue(response(responsesApi
         ? { output: [{ type: "message", content: [{ type: "output_text", text: '{"index":1}' }] }] }
         : { choices: [{ message: { content: '{"index":1}' } }] }));
@@ -345,7 +345,7 @@ describe("OpenCodeAdapter", () => {
     const adapter = new OpenCodeAdapter({
       apiKey: "key",
       baseUrl: "https://example.test/v1",
-      model: "gpt-5.6-luna",
+      model: "gpt-6-luna",
     });
     expect(await adapter.selectImage(IMAGE_REQUEST, IMAGE_CANDIDATES)).toBeNull();
   });
@@ -465,7 +465,7 @@ describe("OpenCodeAdapter", () => {
     const adapter = new OpenCodeAdapter({
       apiKey: "key",
       baseUrl: "https://example.test/v1",
-      model: "gpt-5.6-luna",
+      model: "gpt-6-luna",
     });
 
     expect(await adapter.evaluateAnswer(
@@ -483,7 +483,7 @@ describe("OpenCodeAdapter", () => {
     expect(headers.get("x-opencode-session")).toBe("hermes-vocab");
     const body = JSON.parse(request.body as string) as Record<string, unknown>;
     expect(body).toMatchObject({
-      model: "gpt-5.6-luna",
+      model: "gpt-6-luna",
       max_output_tokens: 4_000,
     });
     expect(body.input).toContain("stubbornly refusing");
@@ -512,7 +512,7 @@ describe("OpenCodeAdapter", () => {
     const adapter = new OpenCodeAdapter({
       apiKey: "key",
       baseUrl: "https://example.test/v1",
-      model: "gpt-5.6-luna",
+      model: "gpt-6-luna",
     });
 
     expect(await adapter.defineEntry("Burlesque")).toMatchObject({
