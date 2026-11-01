@@ -23,6 +23,7 @@ import {
   isTangibleVisualSense,
   validateVisualIntent,
 } from "../src/domain/visual-enrichment";
+import { classifyWrongAnswer, ReplayCorrectionKind } from "../src/domain/replay";
 
 const ASTER_SENSES: readonly SenseCard[] = [{
   partOfSpeech: "noun",
@@ -486,4 +487,35 @@ describe("capture parsing and sense validation", () => {
     expect(prepareCaptureCommand(rawCommand)).toBeNull();
   });
 
+});
+
+describe("classifyWrongAnswer", () => {
+  const classify = (answer: string, displayText: string, direction: "forward" | "reverse" = "reverse") =>
+    classifyWrongAnswer({
+      direction,
+      answer,
+      displayText,
+      savedAnswers: new Set(["accommodate", "affect", "effect", "cat"]),
+    });
+
+  it("scales forgiven typos with the saved entry's length", () => {
+    expect(classify("cot", "cat")).toBeNull();
+    expect(classify("efect", "effect")).toBe(ReplayCorrectionKind.MISSPELLING);
+    expect(classify("eefcct", "effect")).toBeNull();
+    expect(classify("acomodate", "accommodate")).toBe(ReplayCorrectionKind.MISSPELLING);
+    expect(classify("acomodat", "accommodate")).toBeNull();
+    // Adjacent swaps are one typo, and punctuation and case are ignored.
+    expect(classify("Acocmmodate!", "accommodate")).toBe(ReplayCorrectionKind.MISSPELLING);
+  });
+
+  it("never forgives naming another saved entry or a forward-card answer", () => {
+    expect(classify("affect", "effect")).toBeNull();
+    expect(classify("efect", "effect", "forward")).toBeNull();
+  });
+
+  it("recognizes an effort rating sent as an answer in either direction", () => {
+    expect(classify(" Hard ", "effect")).toBe(ReplayCorrectionKind.MISDIRECTED_RATING);
+    expect(classify("good", "effect", "forward")).toBe(ReplayCorrectionKind.MISDIRECTED_RATING);
+    expect(classify("pretty good", "effect", "forward")).toBeNull();
+  });
 });

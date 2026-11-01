@@ -26,7 +26,7 @@ export function slashCommandName(message: string): string | null {
   return token.length > 0 && !token.includes("/") ? token : null;
 }
 
-export type StudyCommandName = "review" | "test" | "endstudy" | "pause" | "unpause";
+export type StudyCommandName = "review" | "test" | "endstudy" | "pause" | "unpause" | "replay";
 
 export type StudyCommand =
   | { readonly kind: "review" }
@@ -34,6 +34,7 @@ export type StudyCommand =
   | { readonly kind: "endstudy" }
   | { readonly kind: "pause" }
   | { readonly kind: "unpause" }
+  | { readonly kind: "replay" }
   | { readonly kind: "usage"; readonly command: StudyCommandName };
 
 const STUDY_COMMANDS: Record<string, StudyCommandName> = {
@@ -42,6 +43,7 @@ const STUDY_COMMANDS: Record<string, StudyCommandName> = {
   endstudy: "endstudy",
   pause: "pause",
   unpause: "unpause",
+  replay: "replay",
 };
 
 /** Null means the message is not a study command and stays capturable. */

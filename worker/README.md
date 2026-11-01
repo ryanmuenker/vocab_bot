@@ -9,7 +9,7 @@ forward and up to three diverse reverse cards per entry, `/review`'s 10-card
 per-local-day introduction quota favoring untouched words,
 breadth-first reverse introductions, unseen-only directional tests, sibling burial, repeatable tail retries,
 literal, model-screened images for newly saved visual vocabulary, and `/review`,
-`/test forward|reverse`, `/endstudy`, `/pause`, and `/unpause`. Every definition
+`/test forward|reverse`, `/endstudy`, `/pause`, `/unpause`, and `/replay`. Every definition
 remains stored; startup and snapshot import remove only surplus reverse cards
 that have never been queued or reviewed.
 
@@ -147,6 +147,21 @@ minutes forward. After ten minutes without one, the pause expires and the next
 scheduled tick resumes unfinished work, including before the normal review
 hour. `/endstudy` remains the explicit way to exit a session. Directional tests
 remain explicit and are not stopped by pausing automatic reviews.
+
+`/replay` re-checks the wrong answers in the latest study session, including
+one still in progress. Two kinds are forgiven. A reverse-card answer that is a
+typo of the saved entry (letters and digits only, case-folded; 1 edit for 4–7
+characters, 2 for 8 or more, none for shorter entries; an adjacent swap is one
+edit) counts as Good, and its unanswered retry is withdrawn. If that retry is
+the question currently waiting, `/replay` moves on to the next one. Answers
+that name a different saved entry are never treated as typos. An answer that is
+exactly an effort rating (`again`, `hard`, `good`, `easy`) on any card is
+removed from the schedule, and the card's retry is still asked. Each affected
+card is rebuilt from its immutable review attempts, so running `/replay` again
+changes nothing and reports those fixes as already applied. The reply lists
+every fix; when the session is a finished directional test, it ends with the
+test results recomputed over the original questions, counting a forgiven typo
+as correct and a misdirected rating by the grade of its retry.
 
 ## Development commands
 

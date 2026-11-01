@@ -43,6 +43,9 @@ import {
   trimPythonWhitespace,
   validateSenseCards,
 } from "../domain/normalization";
+import { classifyWrongAnswer, ReplayCorrectionKind } from "../domain/replay";
+import type { ReplayResult } from "../domain/replay";
+import { normalizeReverseAnswer } from "../domain/routing";
 import {
   DESIRED_RETENTION,
   PARAMETERS_VERSION,
@@ -504,7 +507,6 @@ interface ReverseIntroductionProgress {
 
 interface SelectOptions {
   readonly maximumCount?: number;
-  readonly includeSeenNonDue?: boolean;
   readonly direction?: CardDirection;
   readonly distinctEntries?: boolean;
   readonly onlyUnseen?: boolean;
@@ -1653,9 +1655,11 @@ export class VocabularyStore {
     try {
       return (
         oneOrNull(
+          // An ISO timestamp sorts below the bare date `today` exactly when its
+          // date part does, so the due index answers this without a scan.
           this.sql.exec<{ present: number }>(
             `SELECT 1 AS present FROM vocabulary_cards
-             WHERE state != 'new' AND substr(effective_due_at, 1, 10) < ?
+             WHERE state != 'new' AND effective_due_at < ?
                AND (buried_until_local_date IS NULL OR buried_until_local_date < ?)
              LIMIT 1`,
             today,
@@ -1677,10 +1681,12 @@ export class VocabularyStore {
   currentAnswerContext(): StudyAnswerContext | null {
     try {
       const prompt = oneOrNull(
+        // Start from the single open session so only its prompts are read.
         this.sql.exec<PromptRow>(
           `SELECT p.* FROM study_prompts p
            JOIN study_sessions s ON s.id = p.session_id
-           WHERE s.status = 'active'
+           WHERE s.id = (SELECT id FROM study_sessions WHERE status IN ('active', 'interrupted'))
+             AND s.status = 'active'
              AND p.status IN ('delivered', 'answered')
            ORDER BY p.id DESC LIMIT 1`,
         ),
@@ -1940,7 +1946,310 @@ export class VocabularyStore {
     }
   }
 
+  /**
+   * Forgive the latest session's wrong answers that were reverse-card typos
+   * (counted as Good) or effort ratings sent to the next prompt (no longer
+   * counted). Each affected card is rebuilt from its attempt history, so a
+   * repeated replay changes nothing. A corrected card's unanswered retry is
+   * withdrawn, including a retry prompt that is current. A finished test also
+   * reports its results with the corrections applied.
+   */
+  replayWrongAnswers(now = new Date()): ReplayResult | null {
+    try {
+      return this.storage.transactionSync<ReplayResult>(() => {
+        const latest = oneOrNull(
+          this.sql.exec<{ session_id: number; mode: StudyMode }>(
+            `SELECT a.session_id, s.mode FROM review_attempts a
+             JOIN study_sessions s ON s.id = a.session_id
+             ORDER BY a.id DESC LIMIT 1`,
+          ),
+        );
+        if (latest === null) {
+          return { checked: 0, corrections: [], currentPromptCancelled: false, testResults: null };
+        }
+        const wrong = all(
+          this.sql.exec<{
+            id: number;
+            card_id: number;
+            queue_item_id: number | null;
+            submitted_answer: string | null;
+            direction: CardDirection;
+            display_text: string;
+          }>(
+            `SELECT a.id, a.card_id, a.queue_item_id, a.submitted_answer, c.direction, e.display_text
+             FROM review_attempts a
+             JOIN vocabulary_cards c ON c.id = a.card_id
+             JOIN vocabulary_entries e ON e.id = c.entry_id
+             WHERE a.session_id = ? AND a.evaluator_grade = 'incorrect'
+             ORDER BY a.id`,
+            latest.session_id,
+          ),
+        );
+        const savedAnswers = new Set(
+          all(this.sql.exec<{ display_text: string }>("SELECT display_text FROM vocabulary_entries"))
+            .map(({ display_text }) => normalizeReverseAnswer(display_text)),
+        );
+        const kinds = new Map<number, ReplayCorrectionKind>();
+        const found = wrong.flatMap((row) => {
+          if (row.submitted_answer === null) return [];
+          const kind = classifyWrongAnswer({
+            direction: row.direction,
+            answer: row.submitted_answer,
+            displayText: row.display_text,
+            savedAnswers,
+          });
+          if (kind === null) return [];
+          kinds.set(row.id, kind);
+          return [{ ...row, kind, answer: row.submitted_answer }];
+        });
+
+        const changedCards = new Set<number>();
+        const firstAttemptByCard = new Map<number, number>();
+        for (const row of found) {
+          if (!firstAttemptByCard.has(row.card_id)) firstAttemptByCard.set(row.card_id, row.id);
+        }
+        for (const [cardId, firstAttemptId] of firstAttemptByCard) {
+          if (this.rebuildReplayedCard(cardId, firstAttemptId, kinds)) changedCards.add(cardId);
+        }
+        const withdrawnAttempts = new Set<number>();
+        let currentPromptCancelled = false;
+        for (const row of found) {
+          if (row.kind !== ReplayCorrectionKind.MISSPELLING || row.queue_item_id === null) continue;
+          const withdrawn = this.withdrawRetry(row.queue_item_id, now);
+          if (withdrawn === null) continue;
+          withdrawnAttempts.add(row.id);
+          currentPromptCancelled ||= withdrawn === "current";
+        }
+        const finishedTest =
+          latest.mode !== StudyMode.REVIEW &&
+          found.length > 0 &&
+          oneOrNull(
+            this.sql.exec<{ status: StudySessionStatus }>(
+              "SELECT status FROM study_sessions WHERE id = ?",
+              latest.session_id,
+            ),
+          )?.status === StudySessionStatus.COMPLETED;
+        return {
+          checked: wrong.length,
+          corrections: found.map((row) => ({
+            kind: row.kind,
+            answer: row.answer,
+            displayText: row.display_text,
+            applied: changedCards.has(row.card_id) || withdrawnAttempts.has(row.id),
+          })),
+          currentPromptCancelled,
+          testResults: finishedTest
+            ? {
+                direction:
+                  latest.mode === StudyMode.TEST_FORWARD ? CardDirection.FORWARD : CardDirection.REVERSE,
+                totals: this.correctedTestTotals(latest.session_id, kinds),
+              }
+            : null,
+        };
+      });
+    } catch {
+      return null;
+    }
+  }
+
   // ---------------------------------------------------------------- internals
+
+  /**
+   * Test results over the original questions with replay corrections: a
+   * forgiven typo is correct, and a misdirected rating defers to the grade of
+   * the retry that re-asked the question.
+   */
+  private correctedTestTotals(
+    sessionId: number,
+    kinds: ReadonlyMap<number, ReplayCorrectionKind>,
+  ): TestSummary {
+    const items = all(
+      this.sql.exec<{
+        id: number;
+        retry_of_queue_item_id: number | null;
+        attempt_id: number | null;
+        evaluator_grade: EvaluationGradeValue | null;
+      }>(
+        `SELECT q.id, q.retry_of_queue_item_id, a.id AS attempt_id, a.evaluator_grade
+         FROM study_queue q LEFT JOIN review_attempts a ON a.id = q.completed_attempt_id
+         WHERE q.session_id = ? ORDER BY q.position`,
+        sessionId,
+      ),
+    );
+    const retryOf = new Map(
+      items.flatMap((item) =>
+        item.retry_of_queue_item_id === null ? [] : [[item.retry_of_queue_item_id, item] as const],
+      ),
+    );
+    const totals = { correct: 0, partial: 0, incorrect: 0 };
+    for (const original of items) {
+      if (original.retry_of_queue_item_id !== null) continue;
+      let item: (typeof items)[number] | undefined = original;
+      while (
+        item !== undefined &&
+        item.attempt_id !== null &&
+        kinds.get(item.attempt_id) === ReplayCorrectionKind.MISDIRECTED_RATING
+      ) {
+        item = retryOf.get(item.id);
+      }
+      if (item === undefined || item.attempt_id === null || item.evaluator_grade === null) continue;
+      totals[
+        kinds.get(item.attempt_id) === ReplayCorrectionKind.MISSPELLING
+          ? EvaluationGrade.CORRECT
+          : item.evaluator_grade
+      ] += 1;
+    }
+    return totals;
+  }
+
+  /**
+   * Recompute a card from the state before its first corrected attempt,
+   * replaying every later attempt with corrections applied. False when the
+   * card already holds the replayed state.
+   */
+  private rebuildReplayedCard(
+    cardId: number,
+    firstAttemptId: number,
+    kinds: ReadonlyMap<number, ReplayCorrectionKind>,
+  ): boolean {
+    const card = oneOrNull(
+      this.sql.exec<CardRow>("SELECT * FROM vocabulary_cards WHERE id = ?", cardId),
+    );
+    const chain = all(
+      this.sql.exec<ReplayAttemptRow>(
+        "SELECT * FROM review_attempts WHERE card_id = ? AND id >= ? ORDER BY id",
+        cardId,
+        firstAttemptId,
+      ),
+    );
+    const first = chain[0];
+    if (card === null || first === undefined) return false;
+    let schedule: CardSchedule = createCardSchedule({
+      state: first.before_state,
+      stability: first.before_stability,
+      difficulty: first.before_difficulty,
+      due: new Date(first.before_due_at),
+      lastReview: optionalTimestamp(first.before_last_review_at),
+      repetitions: first.before_repetitions,
+      lapses: first.before_lapses,
+      schedulerKind: card.scheduler_kind,
+      schedulerVersion: card.scheduler_version,
+      parametersVersion: card.parameters_version,
+      parameterFingerprint: card.parameter_fingerprint,
+      desiredRetention: card.desired_retention,
+    });
+    let dueAt = first.before_due_at;
+    let effectiveDueAt = first.before_effective_due_at;
+    let lastReviewAt = first.before_last_review_at;
+    for (const attempt of chain) {
+      const kind = kinds.get(attempt.id);
+      if (kind === ReplayCorrectionKind.MISDIRECTED_RATING) continue;
+      const rating: ReviewRating = kind === ReplayCorrectionKind.MISSPELLING ? "good" : attempt.rating;
+      const reviewedAt = new Date(attempt.reviewed_at);
+      // Mirror finalize: only an Again on a retry occurrence is floored to tomorrow.
+      const retryAgain = rating === "again" && attempt.is_same_session_retry === 1;
+      const result = transition(schedule, rating, reviewedAt, {
+        sameSessionRetry: retryAgain,
+        dueFloorUtc: retryAgain ? this.nextLocalMidnight(reviewedAt) : null,
+      });
+      schedule = result.after;
+      dueAt = isoTimestamp(result.rawDue);
+      effectiveDueAt = isoTimestamp(result.effectiveDue);
+      lastReviewAt = isoTimestamp(reviewedAt);
+    }
+    // A card restored to new with no open queue occurrence must be
+    // introducible again; selection never picks an introduced new card.
+    const orphaned =
+      schedule.state === CardScheduleState.NEW &&
+      oneOrNull(
+        this.sql.exec<{ present: number }>(
+          `SELECT 1 AS present FROM study_queue q
+           JOIN study_sessions s ON s.id = q.session_id
+           WHERE q.card_id = ? AND q.status IN ('queued', 'current')
+             AND s.status IN ('active', 'interrupted')`,
+          cardId,
+        ),
+      ) === null;
+    const introducedLocalDate = orphaned ? null : card.introduced_local_date;
+    if (
+      card.state === schedule.state &&
+      card.stability === schedule.stability &&
+      card.difficulty === schedule.difficulty &&
+      card.due_at === dueAt &&
+      card.effective_due_at === effectiveDueAt &&
+      card.last_review_at === lastReviewAt &&
+      card.repetitions === schedule.repetitions &&
+      card.lapses === schedule.lapses &&
+      card.introduced_local_date === introducedLocalDate
+    ) {
+      return false;
+    }
+    all(
+      this.sql.exec(
+        `UPDATE vocabulary_cards
+         SET state = ?, stability = ?, difficulty = ?, due_at = ?, effective_due_at = ?,
+             last_review_at = ?, repetitions = ?, lapses = ?, introduced_local_date = ?
+         WHERE id = ?`,
+        schedule.state,
+        schedule.stability,
+        schedule.difficulty,
+        dueAt,
+        effectiveDueAt,
+        lastReviewAt,
+        schedule.repetitions,
+        schedule.lapses,
+        introducedLocalDate,
+        cardId,
+      ),
+    );
+    return true;
+  }
+
+  /**
+   * Skip the unanswered retry of a corrected queue item in an open session.
+   * A current retry also loses its prompt and the queue advances.
+   */
+  private withdrawRetry(originalQueueItemId: number, now: Date): "queued" | "current" | null {
+    const retry = oneOrNull(
+      this.sql.exec<{ id: number; session_id: number; status: "queued" | "current" }>(
+        `SELECT q.id, q.session_id, q.status FROM study_queue q
+         JOIN study_sessions s ON s.id = q.session_id
+         WHERE q.retry_of_queue_item_id = ? AND q.status IN ('queued', 'current')
+           AND s.status IN ('active', 'interrupted')`,
+        originalQueueItemId,
+      ),
+    );
+    if (retry === null) return null;
+    if (retry.status === "current") {
+      // An answered retry is settled by its rating like any other answer.
+      const answered = oneOrNull(
+        this.sql.exec<{ present: number }>(
+          "SELECT 1 AS present FROM study_prompts WHERE queue_item_id = ? AND status = 'answered'",
+          retry.id,
+        ),
+      );
+      if (answered !== null) return null;
+      all(
+        this.sql.exec(
+          `UPDATE study_prompts SET status = 'cancelled'
+           WHERE queue_item_id = ? AND status IN ('prepared', 'delivered')`,
+          retry.id,
+        ),
+      );
+    }
+    all(this.sql.exec("UPDATE study_queue SET status = 'skipped' WHERE id = ?", retry.id));
+    if (retry.status === "current" && this.promoteFirstQueued(retry.session_id) === null) {
+      all(
+        this.sql.exec(
+          `UPDATE study_sessions SET status = 'completed', completed_at = ?
+           WHERE id = ? AND status IN ('active', 'interrupted')`,
+          isoTimestamp(now),
+          retry.session_id,
+        ),
+      );
+    }
+    return retry.status;
+  }
 
   private lastInsertId(): number {
     const row = oneOrNull(this.sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id"));
@@ -2017,10 +2326,12 @@ export class VocabularyStore {
   private queryPrompt(status: StudyPromptStatus): StudyPromptSnapshot | null {
     try {
       const row = oneOrNull(
+        // Start from the single open session so only its prompts are read.
         this.sql.exec<PromptRow>(
           `SELECT p.* FROM study_prompts p
            JOIN study_sessions s ON s.id = p.session_id
-           WHERE s.status = 'active' AND p.status = ?
+           WHERE s.id = (SELECT id FROM study_sessions WHERE status IN ('active', 'interrupted'))
+             AND s.status = 'active' AND p.status = ?
            ORDER BY p.id DESC LIMIT 1`,
           status,
         ),
@@ -2099,8 +2410,21 @@ export class VocabularyStore {
     return localMidnightUtc(addLocalDays(localDate(now, this.timeZone), 1), this.timeZone);
   }
 
-  private reverseIntroductionProgress(): ReadonlyMap<number, ReverseIntroductionProgress> {
+  /**
+   * Per-entry reverse introduction count and next allowed local date.
+   * `pendingOnly` limits the read to entries that still have a never-introduced
+   * reverse card, the only entries card selection consults.
+   */
+  private reverseIntroductionProgress(
+    pendingOnly = false,
+  ): ReadonlyMap<number, ReverseIntroductionProgress> {
     const progress = new Map<number, ReverseIntroductionProgress>();
+    const pendingFilter = pendingOnly
+      ? `AND c.entry_id IN (
+           SELECT entry_id FROM vocabulary_cards
+           WHERE state = 'new' AND introduced_local_date IS NULL AND direction = 'reverse'
+         )`
+      : "";
     const introduced = this.sql.exec<{
       entry_id: number;
       introduced_local_date: string | null;
@@ -2110,7 +2434,7 @@ export class VocabularyStore {
               COALESCE(MIN(a.reviewed_at), c.last_review_at, c.created_at) AS first_review_at
        FROM vocabulary_cards c
        LEFT JOIN review_attempts a ON a.card_id = c.id
-       WHERE c.direction = 'reverse'
+       WHERE c.direction = 'reverse' ${pendingFilter}
        GROUP BY c.id
        HAVING c.state != 'new' OR c.introduced_local_date IS NOT NULL OR COUNT(a.id) > 0`,
     );
@@ -2136,32 +2460,16 @@ export class VocabularyStore {
 
   /**
    * Due cards first, ordered by effective due then predicted recall then age;
-   * optionally the weakest seen non-due cards; then a preferred 7/3 split
-   * between untouched forward cards and unseen siblings of attempted entries.
+   * then a preferred 7/3 split between untouched forward cards and unseen
+   * siblings of attempted entries.
    * Either introduction lane borrows capacity the other cannot use. Explicit
    * unseen-only selection bypasses daily accounting. New reverse definitions
    * are breadth-first across entries and spaced by local introduction date.
    */
   private selectCards(now: Date, options: SelectOptions = {}): StudyCardSnapshot[] {
     const today = localDate(now, this.timeZone);
-    const rows =
-      options.direction === undefined
-        ? all(
-            this.sql.exec<CardRow>(
-              `SELECT * FROM vocabulary_cards
-               WHERE (buried_until_local_date IS NULL OR buried_until_local_date < ?)`,
-              today,
-            ),
-          )
-        : all(
-            this.sql.exec<CardRow>(
-              `SELECT * FROM vocabulary_cards
-               WHERE (buried_until_local_date IS NULL OR buried_until_local_date < ?)
-                 AND direction = ?`,
-              today,
-              options.direction,
-            ),
-          );
+    const directionFilter = options.direction === undefined ? "" : "AND direction = ?";
+    const directionArgs = options.direction === undefined ? [] : [options.direction];
     const introducedToday =
       options.onlyUnseen === true
         ? null
@@ -2190,63 +2498,85 @@ export class VocabularyStore {
               today,
             ),
           );
+    const introductionsLeft =
+      options.onlyUnseen === true ||
+      DAILY_INTRODUCTION_LIMIT - (introducedToday?.total ?? 0) > 0;
+    // Seen cards are read through the due index; the second bound is a
+    // superset of "due by now" for any timestamp precision, refined below.
+    const dueBound = isoTimestamp(new Date(Math.floor(now.getTime() / 1_000) * 1_000 + 1_000));
+    const seenRows =
+      options.onlyUnseen === true
+        ? []
+        : all(
+            this.sql.exec<CardRow>(
+              `SELECT * FROM vocabulary_cards
+               WHERE state != 'new' AND effective_due_at < ?
+                 AND (buried_until_local_date IS NULL OR buried_until_local_date < ?)
+                 ${directionFilter}`,
+              dueBound,
+              today,
+              ...directionArgs,
+            ),
+          );
+    // Only never-introduced new cards can be introduced, and only while the
+    // daily quota has room; whether a sibling was attempted is probed per entry.
+    const newRows = !introductionsLeft
+      ? []
+      : all(
+          this.sql.exec<CardRow & { entry_attempted: number }>(
+            `SELECT n.*, EXISTS (
+               SELECT 1 FROM vocabulary_cards sibling
+               JOIN review_attempts attempt ON attempt.card_id = sibling.id
+               WHERE sibling.entry_id = n.entry_id
+             ) AS entry_attempted
+             FROM vocabulary_cards n
+             WHERE n.state = 'new' AND n.introduced_local_date IS NULL
+               AND (n.buried_until_local_date IS NULL OR n.buried_until_local_date < ?)
+               ${directionFilter}`,
+            today,
+            ...directionArgs,
+          ),
+        );
+    const reverseIntroductions =
+      options.direction === CardDirection.FORWARD ||
+      !newRows.some((row) => row.direction === CardDirection.REVERSE)
+        ? null
+        : options.reverseIntroductions ?? this.reverseIntroductionProgress(true);
     const excludedCardIds = options.excludedIds ?? new Set<number>();
     const excludedEntryIds = options.excludedEntryIds ?? new Set<number>();
-    const attemptedEntries =
-      options.onlyUnseen === true
-        ? null
-        : new Set(
-            all(
-              this.sql.exec<{ entry_id: number }>(
-                `SELECT DISTINCT card.entry_id
-                 FROM review_attempts attempt
-                 JOIN vocabulary_cards card ON card.id = attempt.card_id`,
-              ),
-            ).map(({ entry_id }) => entry_id),
-          );
-    const reverseIntroductions =
-      options.direction === CardDirection.FORWARD
-        ? null
-        : options.reverseIntroductions ?? this.reverseIntroductionProgress();
 
     const due: [readonly number[], StudyCardSnapshot][] = [];
-    const weak: [readonly number[], StudyCardSnapshot][] = [];
     const unseen: [readonly number[], StudyCardSnapshot][] = [];
     const untouched: [readonly number[], StudyCardSnapshot][] = [];
     const siblings: [readonly number[], StudyCardSnapshot][] = [];
-    for (const row of rows) {
+    for (const row of newRows) {
       if (excludedCardIds.has(row.id) || excludedEntryIds.has(row.entry_id)) continue;
       const card = cardSnapshot(row);
-      if (card.state === CardScheduleState.NEW) {
-        if (row.introduced_local_date === null) {
-          const reverseProgress = card.direction === CardDirection.REVERSE
-            ? reverseIntroductions?.get(card.entryId)
-            : undefined;
-          if (reverseProgress !== undefined && reverseProgress.nextLocalDate > today) continue;
-          const candidate: [readonly number[], StudyCardSnapshot] = [
-            [reverseProgress?.count ?? 0, card.createdAt.getTime(), card.id],
-            card,
-          ];
-          if (attemptedEntries === null) {
-            unseen.push(candidate);
-          } else if (attemptedEntries.has(card.entryId)) {
-            siblings.push(candidate);
-          } else if (card.direction === CardDirection.FORWARD) {
-            untouched.push(candidate);
-          }
-        }
-        continue;
-      }
-      const recall = retrievability(scheduleFromRow(row), now);
-      if (card.effectiveDue.getTime() <= now.getTime()) {
-        due.push([[card.effectiveDue.getTime(), recall, card.createdAt.getTime(), card.id], card]);
-      } else if (options.includeSeenNonDue === true) {
-        weak.push([[recall, card.createdAt.getTime(), card.id], card]);
+      const reverseProgress = card.direction === CardDirection.REVERSE
+        ? reverseIntroductions?.get(card.entryId)
+        : undefined;
+      if (reverseProgress !== undefined && reverseProgress.nextLocalDate > today) continue;
+      const candidate: [readonly number[], StudyCardSnapshot] = [
+        [reverseProgress?.count ?? 0, card.createdAt.getTime(), card.id],
+        card,
+      ];
+      if (options.onlyUnseen === true) {
+        unseen.push(candidate);
+      } else if (row.entry_attempted === 1) {
+        siblings.push(candidate);
+      } else if (card.direction === CardDirection.FORWARD) {
+        untouched.push(candidate);
       }
     }
+    for (const row of seenRows) {
+      if (excludedCardIds.has(row.id) || excludedEntryIds.has(row.entry_id)) continue;
+      const card = cardSnapshot(row);
+      if (card.effectiveDue.getTime() > now.getTime()) continue;
+      const recall = retrievability(scheduleFromRow(row), now);
+      due.push([[card.effectiveDue.getTime(), recall, card.createdAt.getTime(), card.id], card]);
+    }
     due.sort(byKey);
-    weak.sort(byKey);
-    if (attemptedEntries === null) unseen.sort(byKey);
+    if (options.onlyUnseen === true) unseen.sort(byKey);
     else {
       untouched.sort(byKey);
       siblings.sort(byKey);
@@ -2277,7 +2607,6 @@ export class VocabularyStore {
     }
 
     append(due, due.length);
-    if (options.includeSeenNonDue === true) append(weak, weak.length);
     let remaining = Math.max(
       DAILY_INTRODUCTION_LIMIT - (introducedToday?.total ?? 0),
       0,
@@ -2714,3 +3043,18 @@ type FinalizeRow = CardRow & {
   evaluator_grade: EvaluationGradeValue | null;
   evaluation_feedback: string | null;
 };
+
+interface ReplayAttemptRow extends SqlRow {
+  id: number;
+  rating: ReviewRating;
+  reviewed_at: string;
+  is_same_session_retry: number;
+  before_state: CardScheduleState;
+  before_stability: number | null;
+  before_difficulty: number | null;
+  before_due_at: string;
+  before_effective_due_at: string;
+  before_last_review_at: string | null;
+  before_repetitions: number;
+  before_lapses: number;
+}

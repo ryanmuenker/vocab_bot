@@ -2075,3 +2075,133 @@ describe("VocabularyCompanion admin entry repair", () => {
     });
   });
 });
+
+describe("VocabularyCompanion /replay", () => {
+  /** The entry number of the definition asked last in `text`. */
+  function askedEntry(text: string): number {
+    const asked = [...text.matchAll(/definition (\d+)/gu)].at(-1);
+    if (asked === undefined) throw new Error(`no definition prompt in: ${text}`);
+    return Number(asked[1]);
+  }
+
+  it("forgives typos and misdirected ratings mid-session and stays idempotent", async () => {
+    const io = transport();
+    const stub = companion("replay");
+    await stub.importSnapshot(library(5));
+
+    await stub.enqueueTelegramUpdate(message(1, "/test reverse"));
+    await drain(stub);
+    const misspelled = askedEntry(io.sent.at(-1)!);
+    await stub.enqueueTelegramUpdate(message(2, `wrod-${misspelled}`));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("Retry added at the end.");
+    const misdirected = askedEntry(io.sent.at(-1)!);
+    await stub.enqueueTelegramUpdate(message(3, "Good"));
+    await drain(stub);
+    const confused = askedEntry(io.sent.at(-1)!);
+    const otherWord = confused === 1 ? 2 : 1;
+    await stub.enqueueTelegramUpdate(message(4, `word-${otherWord}`));
+    await drain(stub);
+    const outstanding = io.sent.at(-1)!;
+
+    await stub.enqueueTelegramUpdate(message(5, "/replay"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toBe(
+      "Replay checked 3 wrong answers from your latest session.\n" +
+        `• "wrod-${misspelled}" for Word-${misspelled}: misspelling, now counted as Good.\n` +
+        `• "Good" for Word-${misdirected}: effort rating sent to the next prompt, no longer counted.`,
+    );
+
+    const exported = (await stub.exportSnapshot())!;
+    const reverseCard = (entry: number) => exported.cards.find((card) => card.id === entry * 2)!;
+    // The typo counts as a first Good review instead of a failure.
+    expect(reverseCard(misspelled)).toMatchObject({ state: "review", repetitions: 1, lapses: 0 });
+    // The misdirected rating is undone; the card is still owed an answer.
+    expect(reverseCard(misdirected)).toMatchObject({ state: "new", repetitions: 0 });
+    // Naming a different saved word is a real mistake.
+    expect(reverseCard(confused)).toMatchObject({ state: "relearning" });
+    const retryOf = (entry: number) => {
+      const original = exported.studyQueue.find(
+        (item) => item.cardId === entry * 2 && item.retryOfQueueItemId === null,
+      )!;
+      return exported.studyQueue.find((item) => item.retryOfQueueItemId === original.id)!;
+    };
+    expect(retryOf(misspelled).status).toBe("skipped");
+    expect(retryOf(misdirected).status).toBe("queued");
+    expect(retryOf(confused).status).toBe("queued");
+
+    await stub.enqueueTelegramUpdate(message(6, "/replay"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain(`misspelling, now counted as Good (already fixed).`);
+    expect((await stub.exportSnapshot())!.cards).toEqual(exported.cards);
+
+    // The outstanding question still accepts its answer.
+    await stub.enqueueTelegramUpdate(message(7, `word-${askedEntry(outstanding)}`));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("Grade: Correct");
+  });
+
+  it("withdraws a delivered retry of the corrected word and moves on", async () => {
+    const io = transport();
+    const stub = companion("replay-current");
+    await stub.importSnapshot(library(5));
+
+    await stub.enqueueTelegramUpdate(message(1, "/test reverse"));
+    await drain(stub);
+    let update = 2;
+    for (let question = 1; question <= 4; question += 1) {
+      await stub.enqueueTelegramUpdate(message(update++, `word-${askedEntry(io.sent.at(-1)!)}`));
+      await drain(stub);
+      await stub.enqueueTelegramUpdate(message(update++, "easy"));
+      await drain(stub);
+    }
+    const last = askedEntry(io.sent.at(-1)!);
+    await stub.enqueueTelegramUpdate(message(update++, `word-${last}x`));
+    await drain(stub);
+    // The only remaining work is the retry, so it is asked immediately.
+    expect(askedEntry(io.sent.at(-1)!)).toBe(last);
+
+    await stub.enqueueTelegramUpdate(message(update++, "/replay"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toBe(
+      "Replay checked 1 wrong answer from your latest session.\n" +
+        `• "word-${last}x" for Word-${last}: misspelling, now counted as Good.\n\n` +
+        "Reverse test complete.\nResults: 5 correct, 0 partial, 0 incorrect.",
+    );
+    const exported = (await stub.exportSnapshot())!;
+    expect(exported.studySessions.at(-1)!.status).toBe("completed");
+    expect(exported.studyPrompts.at(-1)!.status).toBe("cancelled");
+    expect(exported.cards.find((card) => card.id === last * 2)).toMatchObject({ lapses: 0 });
+
+    // With the session over, ordinary text is captured, not graded.
+    await stub.enqueueTelegramUpdate(message(update++, `word-${last}`));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("Already saved.");
+  });
+
+  it("rescores a finished test, crediting a misdirected rating with its retry's grade", async () => {
+    const io = transport();
+    const stub = companion("replay-finished");
+    await stub.importSnapshot(library(5));
+
+    await stub.enqueueTelegramUpdate(message(1, "/test reverse"));
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(2, "good"));
+    await drain(stub);
+    let update = 3;
+    // Four remaining originals, then the retry of the misdirected question.
+    for (let question = 1; question <= 5; question += 1) {
+      await stub.enqueueTelegramUpdate(message(update++, `word-${askedEntry(io.sent.at(-1)!)}`));
+      await drain(stub);
+      await stub.enqueueTelegramUpdate(message(update++, "easy"));
+      await drain(stub);
+    }
+    expect(io.sent.at(-1)).toContain("Results: 4 correct, 0 partial, 1 incorrect.");
+
+    await stub.enqueueTelegramUpdate(message(update++, "/replay"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toMatch(
+      /no longer counted\.\n\nReverse test complete\.\nResults: 5 correct, 0 partial, 0 incorrect\.$/u,
+    );
+  });
+});

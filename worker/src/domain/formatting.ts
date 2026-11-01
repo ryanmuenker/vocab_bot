@@ -9,6 +9,8 @@ import type {
   VocabularyEntry,
   VocabularySense,
 } from "./models";
+import { ReplayCorrectionKind } from "./replay";
+import type { ReplayResult } from "./replay";
 
 /** Directional tests always run a fixed five-card queue. */
 const TEST_REQUIRED_CARDS = 5;
@@ -237,6 +239,31 @@ export function formatStudySchedule(
     text += "\nRetry added at the end.";
   }
   return options.nextPrompt ? `${text}\n\n${options.nextPrompt}` : text;
+}
+
+export function formatReplay(result: ReplayResult): string {
+  if (result.checked === 0) {
+    return "Your latest study session has no wrong answers to replay.";
+  }
+  const heading =
+    `Replay checked ${result.checked} wrong ${result.checked === 1 ? "answer" : "answers"} ` +
+    "from your latest session.";
+  if (result.corrections.length === 0) {
+    return `${heading}\nNone were misspellings or effort ratings sent to the next prompt.`;
+  }
+  const lines = result.corrections.map((correction) => {
+    const outcome =
+      correction.kind === ReplayCorrectionKind.MISSPELLING
+        ? "misspelling, now counted as Good"
+        : "effort rating sent to the next prompt, no longer counted";
+    const status = correction.applied ? "" : " (already fixed)";
+    return `• "${correction.answer}" for ${displayEntry(correction.displayText)}: ${outcome}${status}.`;
+  });
+  const results =
+    result.testResults === null
+      ? ""
+      : `\n\n${formatDirectionalTotals(result.testResults.direction, result.testResults.totals)}`;
+  return `${heading}\n${lines.join("\n")}${results}`;
 }
 
 export function formatDirectionalTotals(

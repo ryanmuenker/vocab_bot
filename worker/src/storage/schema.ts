@@ -436,6 +436,16 @@ CREATE INDEX IF NOT EXISTS vocabulary_cards_due_idx
   ON vocabulary_cards(effective_due_at, id);
 CREATE INDEX IF NOT EXISTS vocabulary_cards_entry_idx
   ON vocabulary_cards(entry_id, direction, sense_id);
+-- Seen-card due checks and never-introduced card selection read only their
+-- candidates instead of every card.
+CREATE INDEX IF NOT EXISTS vocabulary_cards_seen_due_idx
+  ON vocabulary_cards(effective_due_at) WHERE state != 'new';
+CREATE INDEX IF NOT EXISTS vocabulary_cards_unintroduced_idx
+  ON vocabulary_cards(entry_id) WHERE state = 'new' AND introduced_local_date IS NULL;
+-- Start-up apostrophe folding visits only rows that still need it.
+CREATE INDEX IF NOT EXISTS vocabulary_entries_curly_apostrophe_idx
+  ON vocabulary_entries(id)
+  WHERE normalized_text LIKE '%‘%' OR normalized_text LIKE '%’%' OR normalized_text LIKE '%ʼ%';
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_study_session_idx
   ON study_sessions((1)) WHERE status IN ('active', 'interrupted');
@@ -448,9 +458,14 @@ CREATE INDEX IF NOT EXISTS study_queue_order_idx
   ON study_queue(session_id, position);
 CREATE INDEX IF NOT EXISTS study_queue_card_idx
   ON study_queue(card_id);
+CREATE INDEX IF NOT EXISTS study_queue_introduced_idx
+  ON study_queue(introduced_local_date);
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_study_prompt_idx
   ON study_prompts((1)) WHERE status IN ('prepared', 'delivered', 'answered');
+-- Current-prompt lookups walk one session's prompts, not the whole history.
+CREATE INDEX IF NOT EXISTS study_prompts_session_idx
+  ON study_prompts(session_id, id);
 CREATE UNIQUE INDEX IF NOT EXISTS one_prompt_per_queue_occurrence_idx
   ON study_prompts(queue_item_id);
 
@@ -465,6 +480,9 @@ CREATE INDEX IF NOT EXISTS inbox_events_actionable_idx
   ON inbox_events(status, id);
 CREATE INDEX IF NOT EXISTS inbox_events_capture_key_idx
   ON inbox_events(normalized_key, id);
+CREATE INDEX IF NOT EXISTS inbox_events_curly_apostrophe_idx
+  ON inbox_events(id)
+  WHERE normalized_key LIKE '%‘%' OR normalized_key LIKE '%’%' OR normalized_key LIKE '%ʼ%';
 CREATE INDEX IF NOT EXISTS image_backfill_attempts_status_idx
   ON image_backfill_attempts(status, attempted_at, id);
 

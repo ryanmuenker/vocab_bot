@@ -8,6 +8,7 @@ import {
   formatStudyEvaluation,
   formatStudyEvaluationResult,
   formatStudyPrompt,
+  formatReplay,
   formatStudySchedule,
 } from "./domain/formatting";
 import { readInspectorData } from "./domain/inspector";
@@ -89,6 +90,10 @@ const REVIEW_USAGE = "Usage: /review";
 const ENDSTUDY_USAGE = "Usage: /endstudy";
 const PAUSE_USAGE = "Usage: /pause";
 const UNPAUSE_USAGE = "Usage: /unpause";
+const REPLAY_USAGE =
+  "Usage: /replay\n" +
+  "Forgive wrong answers in your latest session that were reverse-card misspellings " +
+  "or effort ratings sent to the next prompt.";
 const TEST_USAGE =
   "Usage: /test forward|reverse\n" +
   "Forward: recall each saved meaning from its word.\n" +
@@ -99,6 +104,7 @@ const COMMAND_USAGE: Readonly<Record<StudyCommandName, string>> = {
   endstudy: ENDSTUDY_USAGE,
   pause: PAUSE_USAGE,
   unpause: UNPAUSE_USAGE,
+  replay: REPLAY_USAGE,
 };
 const PAUSED_REPLY =
   "Automatic reviews paused. Your unfinished review is preserved. " +
@@ -692,6 +698,38 @@ export class VocabularyCompanion extends DurableObject<Env> {
         );
       }
       return this.insertReadyEvent(dedupeKey, "telegram", response, createdAt, null);
+    }
+    if (command.kind === "replay") {
+      const result = this.store.replayWrongAnswers(now);
+      if (result === null) {
+        return this.insertReadyEvent(
+          dedupeKey,
+          "telegram",
+          "I couldn't replay your wrong answers. Please try again.",
+          createdAt,
+          null,
+        );
+      }
+      const text = formatReplay(result);
+      if (!result.currentPromptCancelled) {
+        return this.insertReadyEvent(dedupeKey, "telegram", text, createdAt, null);
+      }
+      // The delivered question was a corrected card's retry: move on to the next.
+      const snapshot = this.store.snapshot(now);
+      if (snapshot === null) {
+        // A finished test's results already announce completion.
+        const done = result.testResults === null ? `${text}\n\nSession complete.` : text;
+        return this.insertReadyEvent(dedupeKey, "telegram", done, createdAt, null);
+      }
+      const prompt =
+        snapshot.status === StudySessionStatus.ACTIVE ? this.prepareStudyPrompt(now) : null;
+      return this.insertReadyEvent(
+        dedupeKey,
+        "telegram",
+        prompt === null ? text : `${text}\n\n${prompt.promptText}`,
+        createdAt,
+        prompt?.id ?? null,
+      );
     }
     if (command.kind === "endstudy") {
       const text =
