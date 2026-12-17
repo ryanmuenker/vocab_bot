@@ -1,7 +1,8 @@
 import { parseStudyCommand, slashCommandName } from "./domain/routing";
 import { EntryTextStatus } from "./domain/models";
 import { normalizeEntryText } from "./domain/normalization";
-import { parseVerifiedEnvelope, sha256Snapshot } from "./domain/snapshot";
+import { sha256Snapshot } from "./domain/snapshot";
+import { MAX_IMPORT_BYTES } from "./domain/snapshot-stream";
 import { TelegramAdapter } from "./integrations/telegram";
 import { INSPECTOR_HTML } from "./inspector-page";
 
@@ -10,7 +11,6 @@ export { VocabularyCompanion } from "./vocabulary-companion";
 export type AdminEnv = Env & { ADMIN_TOKEN?: string };
 
 const MAX_BODY_BYTES = 65_536;
-const MAX_IMPORT_BYTES = 1_048_576;
 const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8" } as const;
 const INSPECTOR_JSON_HEADERS = {
   ...JSON_HEADERS,
@@ -81,15 +81,17 @@ function owner(env: Env) {
 
 function telegramMessage(value: unknown, env: Env) {
   const update = object(value);
-  const message = update === null ? null : object(update.message);
-  const chat = message === null ? null : object(message.chat);
-  const sender = message === null ? null : object(message.from);
+  const callback = object(update?.callback_query);
+  const message = object(callback === null ? update?.message : callback.message);
+  const chat = object(message?.chat);
+  const sender = object(callback === null ? message?.from : callback.from);
   if (
     update === null ||
     !Number.isSafeInteger(update.update_id) ||
     message === null ||
     !Number.isSafeInteger(message.message_id) ||
-    typeof message.text !== "string" ||
+    (callback === null ? typeof message.text !== "string" :
+      typeof callback.id !== "string" || !callback.id || typeof callback.data !== "string") ||
     chat === null ||
     chat.type !== "private" ||
     sender === null ||
@@ -102,7 +104,8 @@ function telegramMessage(value: unknown, env: Env) {
     messageId: message.message_id as number,
     chatId: String(chat.id),
     senderId: String(sender.id),
-    text: message.text,
+    text: (callback === null ? message.text : callback.data) as string,
+    callbackId: callback?.id as string | undefined,
     receivedAt: new Date().toISOString(),
   };
 }
@@ -122,6 +125,14 @@ async function webhook(request: Request, env: Env): Promise<Response> {
   }
   const admitted = telegramMessage(payload, env);
   if (admitted === null) return new Response(null, { status: 200 });
+  if (admitted.callbackId !== undefined) {
+    const result = await owner(env).enqueueTelegramCallback(admitted);
+    return json({
+      method: "answerCallbackQuery",
+      callback_query_id: admitted.callbackId,
+      text: result === "stale" ? "Use the buttons on the latest question or grade." : undefined,
+    });
+  }
   // Unknown slash commands are ignored; anything else is capturable text.
   const commandName = slashCommandName(admitted.text);
   if (commandName !== null && parseStudyCommand(admitted.text) === null) {
@@ -140,9 +151,17 @@ async function admin(request: Request, env: AdminEnv, pathname: string): Promise
 
   try {
     if (request.method === "POST" && pathname === "/admin/import") {
-      const envelope = await parseVerifiedEnvelope(await readJson(request, MAX_IMPORT_BYTES));
-      if (envelope === null) return json({ error: "invalid request" }, 400);
-      return json(await owner(env).importSnapshot(envelope.snapshot));
+      const length = Number(request.headers.get("Content-Length"));
+      if (!Number.isSafeInteger(length) || length < 0 || length > MAX_IMPORT_BYTES) {
+        return json({ error: "payload too large" }, 413);
+      }
+      const type = request.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
+      if (type !== "application/json" || request.body === null) return json({ error: "invalid request" }, 400);
+      const result = await owner(env).importSnapshotEnvelope(request.body);
+      if (result === "too_large") return json({ error: "payload too large" }, 413);
+      if (result === "invalid") return json({ error: "invalid request" }, 400);
+      if (result === "conflict") return json({ error: "snapshot import requires empty storage" }, 409);
+      return json(result);
     }
     if (request.method === "GET" && pathname === "/admin/export") {
       const snapshot = await owner(env).exportSnapshot();
@@ -245,6 +264,14 @@ async function admin(request: Request, env: AdminEnv, pathname: string): Promise
     }
     if (request.method === "POST" && pathname === "/admin/delete-entries") {
       const body = object(await readJson(request));
+      if (body !== null && exactKeys(body, ["id", "displayText"])) {
+        if (!Number.isSafeInteger(body.id) || (body.id as number) <= 0 ||
+            typeof body.displayText !== "string" || !body.displayText.trim()) {
+          return json({ error: "invalid request" }, 400);
+        }
+        const result = await owner(env).deleteEntryById(body.id as number, body.displayText);
+        return result.deleted.length === 0 ? json({ error: "entry changed or missing" }, 409) : json(result);
+      }
       if (
         body === null ||
         !exactKeys(body, ["displayTexts"]) ||

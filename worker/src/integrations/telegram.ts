@@ -64,6 +64,21 @@ function photoSizeReceipt(value: unknown): TelegramPhotoSizeReceipt | null {
   return photo as unknown as TelegramPhotoSizeReceipt;
 }
 
+export class TelegramSendError extends Error {
+  constructor(readonly status: number, readonly retryAfter: number = 0) {
+    super("Telegram send rejected");
+  }
+
+  get permanent(): boolean {
+    return this.status >= 400 && this.status < 500 && this.status !== 408 && this.status !== 429;
+  }
+}
+
+export interface TelegramButton {
+  readonly text: string;
+  readonly callback_data: string;
+}
+
 export class TelegramAdapter {
   constructor(private readonly config: TelegramConfig) {}
 
@@ -71,27 +86,50 @@ export class TelegramAdapter {
   async sendText(text: string): Promise<number[]> {
     const messageIds: number[] = [];
     for (const chunk of splitTelegramMessage(text)) {
+      messageIds.push(await this.sendChunk(chunk));
+    }
+    return messageIds;
+  }
+
+  async sendChunk(text: string, buttons?: readonly TelegramButton[]): Promise<number> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8_000);
+    try {
       const response = await fetch(
         `https://api.telegram.org/bot${this.config.botToken}/sendMessage`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chat_id: this.config.chatId, text: chunk }),
+          body: JSON.stringify({
+            chat_id: this.config.chatId,
+            text,
+            reply_markup: buttons?.length ? { inline_keyboard: [buttons] } : undefined,
+          }),
+          signal: controller.signal,
         },
       );
-      if (!response.ok) throw new Error("Telegram send failed");
-      const payload = (await response.json()) as {
-        readonly ok?: unknown;
-        readonly result?: { readonly message_id?: unknown };
-      };
-      if (payload.ok !== true) throw new Error("Telegram send rejected");
+      const payload = await response.json<{
+        ok?: boolean;
+        error_code?: number;
+        parameters?: { retry_after?: number };
+        result?: { message_id?: number };
+      }>().catch((error: unknown) => {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      });
+      if (!response.ok || payload?.ok !== true) {
+        const status = response.ok ? payload?.error_code ?? response.status : response.status;
+        const delay = payload?.parameters?.retry_after;
+        throw new TelegramSendError(status, delay && Number.isSafeInteger(delay) && delay > 0 ? delay : 0);
+      }
       const messageId = payload.result?.message_id;
-      if (!Number.isSafeInteger(messageId)) {
+      if (messageId === undefined || !Number.isSafeInteger(messageId) || messageId <= 0) {
         throw new Error("Telegram response missing message id");
       }
-      messageIds.push(messageId as number);
+      return messageId;
+    } finally {
+      clearTimeout(timeout);
     }
-    return messageIds;
   }
 
   /** Sends one URL or reusable file-id photo and returns its largest receipt. */

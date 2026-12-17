@@ -478,6 +478,8 @@ CREATE INDEX IF NOT EXISTS review_attempts_card_time_idx
 
 CREATE INDEX IF NOT EXISTS inbox_events_actionable_idx
   ON inbox_events(status, id);
+CREATE INDEX IF NOT EXISTS inbox_events_target_idx
+  ON inbox_events(prepared_target_id, id) WHERE prepared_target_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inbox_events_capture_key_idx
   ON inbox_events(normalized_key, id);
 CREATE INDEX IF NOT EXISTS inbox_events_curly_apostrophe_idx

@@ -82,9 +82,9 @@ var byId=function(id){return document.getElementById(id)};
 var gate=byId("gate"),app=byId("app"),gateError=byId("gate-error"),statusMessage=byId("status-message");
 function node(tag,className,text){var value=document.createElement(tag);if(className)value.className=className;if(text!==undefined)value.textContent=text;return value}
 function prettyStatus(value){return value.charAt(0).toUpperCase()+value.slice(1)}
-function shortDate(value){if(value===null)return "—";return new Intl.DateTimeFormat("en",{day:"2-digit",month:"short",timeZone:"UTC"}).format(new Date(value))}
+var dateFormat;
+function shortDate(value){return value===null?"—":dateFormat.format(Date.parse(value))}
 function days(value){return value===null?"—":value.toFixed(1)+" d"}
-function firstDue(entry){var values=entry.cards.map(function(card){return card.effectiveDueAt}).sort();return values[0]||null}
 function filteredEntries(){
   if(data===null)return [];
   var query=byId("search").value.trim().toLocaleLowerCase().replace(/[\u2018\u2019\u02BC]/g,"'");
@@ -96,17 +96,17 @@ function filteredEntries(){
   values.sort(function(left,right){
     if(sort==="alphabetical")return left.normalizedText.localeCompare(right.normalizedText);
     if(sort==="added")return right.dateAdded.localeCompare(left.dateAdded)||left.id-right.id;
-    if(sort==="due")return (firstDue(left)||"9999").localeCompare(firstDue(right)||"9999")||left.id-right.id;
+    if(sort==="due")return left.dueTime-right.dueTime||left.id-right.id;
     return (right.weakestStability===null?-1:right.weakestStability)-(left.weakestStability===null?-1:left.weakestStability)||left.id-right.id;
   });
   return values;
 }
-function selectEntry(id){var restoreFocus=document.activeElement&&document.activeElement.hasAttribute("data-entry-id");selectedId=id;renderAtlas();renderTable();renderDetail();if(restoreFocus){var container=byId(mode==="atlas"?"atlas-view":"table-view"),target=container.querySelector('[data-entry-id="'+id+'"]');if(target)target.focus()}}
+function selectEntry(id){var restoreFocus=document.activeElement&&document.activeElement.hasAttribute("data-entry-id");selectedId=id;renderEntries();if(restoreFocus){var container=byId(mode==="atlas"?"atlas-view":"table-view"),target=container.querySelector('[data-entry-id="'+id+'"]');if(target)target.focus()}}
 async function deleteEntry(entry,button,message){
   var token=sessionStorage.getItem(TOKEN_KEY);if(!token){setGate(true);return}
   button.disabled=true;button.textContent="Deleting…";message.textContent="";
   try{
-    var response=await fetch("/admin/delete-entries",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({displayTexts:[entry.displayText]})});
+    var response=await fetch("/admin/delete-entries",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({id:entry.id,displayText:entry.displayText})});
     if(response.status===401){sessionStorage.removeItem(TOKEN_KEY);gateError.textContent="Invalid token";setGate(true);return}
     var result=await response.json();
     if(!response.ok||!Array.isArray(result.deleted)||!result.deleted.some(function(value){return value.id===entry.id}))throw new Error("Deletion failed");
@@ -117,8 +117,8 @@ function renderCounts(){
   ["total","unseen","learning","memorized"].forEach(function(key){byId("count-"+key).textContent=data.summary[key];if(key!=="total")byId("filter-"+key).textContent=data.summary[key]});
   byId("filter-all").textContent=data.summary.total;byId("filter-due").textContent=data.summary.due;byId("generated-at").textContent="Updated "+shortDate(data.generatedAt);
 }
-function renderAtlas(){
-  var values=filteredEntries(),groups={unseen:[],learning:[],memorized:[]};
+function renderAtlas(values){
+  var groups={unseen:[],learning:[],memorized:[]};
   values.forEach(function(entry){groups[entry.status].push(entry)});
   ["unseen","learning","memorized"].forEach(function(status){
     var lane=byId("lane-"+status);lane.replaceChildren();byId("lane-"+status+"-count").textContent=groups[status].length;
@@ -128,11 +128,12 @@ function renderAtlas(){
     });
   });
 }
-function renderTable(){
+function renderTable(values){
   var body=byId("table-body");body.replaceChildren();
-  filteredEntries().forEach(function(entry){
+  values.forEach(function(entry){
     var row=node("tr");row.dataset.selected=String(entry.id===selectedId);var wordCell=node("td"),button=node("button","entry-button",entry.displayText);button.type="button";button.dataset.entryId=String(entry.id);button.addEventListener("click",function(){selectEntry(entry.id)});wordCell.append(button);
-    var definition=entry.senses[0]?entry.senses[0].definition:"—";row.append(wordCell,node("td","definition-cell",definition),node("td","",prettyStatus(entry.status)),node("td","",days(entry.weakestStability)),node("td","",shortDate(firstDue(entry))));body.append(row);
+    var due=entry.status==="unseen"?"New":entry.nextDueAt===null?"Buried":shortDate(entry.nextDueAt);
+    var definition=entry.senses[0]?entry.senses[0].definition:"—";row.append(wordCell,node("td","definition-cell",definition),node("td","",prettyStatus(entry.status)),node("td","",days(entry.weakestStability)),node("td","",due));body.append(row);
   });
 }
 function renderDetail(){
@@ -140,11 +141,26 @@ function renderDetail(){
   if(!entry){detail.append(node("div","empty-detail","Select a word"));return}
   var titleline=node("div","titleline"),titlebox=node("div"),title=node("h1","entry-title",entry.displayText),meta=node("div","meta","Added "+shortDate(entry.dateAdded)+(entry.lastReviewed?" · reviewed "+shortDate(entry.lastReviewed):"")),tag=node("span","tag",prettyStatus(entry.status)),tone=entry.status==="unseen"?"new":entry.status;tag.style.setProperty("--tone","var(--"+tone+")");titlebox.append(title,meta);titleline.append(titlebox,tag);detail.append(titleline);
   entry.senses.forEach(function(sense){var block=node("section","sense"),part=node("b","",sense.partOfSpeech),definition=node("p","",sense.definition);block.append(part,definition);if(sense.exampleSentence)block.append(node("div","example",sense.exampleSentence));detail.append(block)});
-  var table=node("table","memory"),head=node("thead"),headRow=node("tr");["Card","Stability","Due"].forEach(function(label){headRow.append(node("th","",label))});head.append(headRow);var body=node("tbody");entry.cards.forEach(function(card){var row=node("tr"),senseIndex=entry.senses.findIndex(function(sense){return sense.id===card.senseId})+1,label=card.direction==="forward"?"Forward":"Reverse"+(senseIndex===0?"":" · "+senseIndex);row.append(node("td","",label),node("td","",days(card.stability)),node("td","",shortDate(card.effectiveDueAt)));body.append(row)});table.append(head,body);detail.append(table);
-  if(entry.recentAttempts.length){var recent=node("section","recent"),heading=node("h3","","Recent attempts");recent.append(heading);entry.recentAttempts.forEach(function(attempt){var line=node("div","attempt");line.append(node("span","",shortDate(attempt.reviewedAt)+" · "+attempt.direction),node("b","",prettyStatus(attempt.rating)),node("span","",attempt.evaluatorGrade===null?"—":prettyStatus(attempt.evaluatorGrade)));recent.append(line)});detail.append(recent)}
-  var danger=node("section","danger-zone"),dangerHeading=node("h3","","Maintenance"),dangerCopy=node("p","danger-copy","Permanently remove this entry, its cards, review history, and queued prompts."),deleteButton=node("button","delete-entry","Delete entry"),dangerStatus=node("div","danger-status");deleteButton.type="button";deleteButton.setAttribute("aria-describedby","delete-entry-help");dangerCopy.id="delete-entry-help";dangerStatus.setAttribute("role","status");deleteButton.addEventListener("click",function(){if(window.confirm('Delete "'+entry.displayText+'" permanently?\\n\\nThis removes its senses, cards, review history, and queued prompts. This cannot be undone.'))deleteEntry(entry,deleteButton,dangerStatus)});danger.append(dangerHeading,dangerCopy,deleteButton,dangerStatus);detail.append(danger);
+  var table=node("table","memory"),head=node("thead"),headRow=node("tr");["Card","Stability","Due"].forEach(function(label){headRow.append(node("th","",label))});head.append(headRow);var body=node("tbody");
+  entry.cards.forEach(function(card){
+    var row=node("tr"),senseIndex=entry.senses.findIndex(function(sense){return sense.id===card.senseId})+1,label=card.direction==="forward"?"Forward":"Reverse"+(senseIndex===0?"":" · "+senseIndex);
+    var due=card.state==="new"?"New":card.buried?"Buried":shortDate(card.effectiveDueAt);
+    row.append(node("td","",label),node("td","",days(card.stability)),node("td","",due));body.append(row);
+  });table.append(head,body);detail.append(table);
+  if(entry.recentAttempts.length){
+    var recent=node("section","recent"),heading=node("h3","","Recent attempts");recent.append(heading);
+    entry.recentAttempts.forEach(function(attempt){
+      var line=node("div","attempt"),label=attempt.source.startsWith("test_")?attempt.source.replace("_"," "):attempt.direction;
+      line.append(node("span","",shortDate(attempt.reviewedAt)+" · "+label),node("b","",prettyStatus(attempt.rating)),node("span","",attempt.evaluatorGrade===null?"—":prettyStatus(attempt.evaluatorGrade)));recent.append(line);
+    });detail.append(recent)
+  }
+  var danger=node("section","danger-zone"),dangerHeading=node("h3","","Maintenance"),dangerCopy=node("p","danger-copy","Permanently remove this entry, its cards, review history, and queued prompts."),deleteButton=node("button","delete-entry","Delete entry"),dangerStatus=node("div","danger-status");deleteButton.type="button";deleteButton.setAttribute("aria-describedby","delete-entry-help");dangerCopy.id="delete-entry-help";dangerStatus.setAttribute("role","status");deleteButton.addEventListener("click",function(){if(window.confirm('Delete "'+entry.displayText+'" permanently?\n\nThis removes its senses, cards, review history, and queued prompts. This cannot be undone.'))deleteEntry(entry,deleteButton,dangerStatus)});danger.append(dangerHeading,dangerCopy,deleteButton,dangerStatus);detail.append(danger);
 }
-function render(){if(selectedId===null&&data.entries.length)selectedId=data.entries[0].id;renderCounts();renderAtlas();renderTable();renderDetail()}
+function renderEntries(){
+  var values=filteredEntries();
+  if(!values.some(function(entry){return entry.id===selectedId}))selectedId=values.length?values[0].id:null;
+  renderAtlas(values);renderTable(values);renderDetail();
+}
 function setMode(next){mode=next;byId("atlas-view").hidden=mode!=="atlas";byId("table-view").hidden=mode!=="table";byId("mode-atlas").setAttribute("aria-pressed",String(mode==="atlas"));byId("mode-table").setAttribute("aria-pressed",String(mode==="table"));byId("mode-table-top").textContent=mode==="atlas"?"Table":"Atlas";byId("zoom-in").hidden=mode!=="atlas";byId("zoom-out").hidden=mode!=="atlas"}
 function transformWorld(){byId("atlas-world").style.transform="translate("+offsetX+"px,"+offsetY+"px) scale("+scale+")"}
 function setGate(visible){gate.hidden=!visible;app.hidden=visible;if(visible)requestAnimationFrame(function(){byId("token").focus()})}
@@ -155,12 +171,14 @@ async function loadData(){
     var response=await fetch("/admin/inspector-data",{headers:{Authorization:"Bearer "+token}});
     if(response.status===401){sessionStorage.removeItem(TOKEN_KEY);gateError.textContent="Invalid token";setGate(true);return false}
     if(!response.ok)throw new Error("Request failed with "+response.status);
-    data=await response.json();statusMessage.textContent="";setGate(false);render();return true;
+    data=await response.json();dateFormat=new Intl.DateTimeFormat("en",{day:"2-digit",month:"short",timeZone:data.timeZone});
+    data.entries.forEach(function(entry){entry.dueTime=entry.nextDueAt===null?Infinity:Date.parse(entry.nextDueAt)});
+    statusMessage.textContent="";setGate(false);renderCounts();renderEntries();return true;
   }catch(error){statusMessage.textContent=data===null?"Could not load vocabulary":"Refresh failed · try again";if(data===null){gateError.textContent="Could not load vocabulary";setGate(true)}return false}
 }
 byId("token-form").addEventListener("submit",function(event){event.preventDefault();sessionStorage.setItem(TOKEN_KEY,byId("token").value);loadData()});
-byId("refresh").addEventListener("click",loadData);byId("search").addEventListener("input",function(){renderAtlas();renderTable()});byId("sort").addEventListener("change",function(event){sort=event.target.value;renderAtlas();renderTable()});
-document.querySelectorAll("[data-filter]").forEach(function(button){button.addEventListener("click",function(){filter=button.dataset.filter;document.querySelectorAll("[data-filter]").forEach(function(item){item.setAttribute("aria-pressed",String(item===button))});renderAtlas();renderTable()})});
+byId("refresh").addEventListener("click",loadData);byId("search").addEventListener("input",renderEntries);byId("sort").addEventListener("change",function(event){sort=event.target.value;renderEntries()});
+document.querySelectorAll("[data-filter]").forEach(function(button){button.addEventListener("click",function(){filter=button.dataset.filter;document.querySelectorAll("[data-filter]").forEach(function(item){item.setAttribute("aria-pressed",String(item===button))});renderEntries()})});
 byId("mode-atlas").addEventListener("click",function(){setMode("atlas")});byId("mode-table").addEventListener("click",function(){setMode("table")});byId("mode-table-top").addEventListener("click",function(){setMode(mode==="atlas"?"table":"atlas")});
 byId("zoom-in").addEventListener("click",function(){scale=Math.min(1.8,scale+.15);transformWorld()});byId("zoom-out").addEventListener("click",function(){scale=Math.max(.55,scale-.15);transformWorld()});
 var atlas=byId("atlas-view");atlas.addEventListener("wheel",function(event){event.preventDefault();scale=Math.max(.55,Math.min(1.8,scale-event.deltaY*.001));transformWorld()},{passive:false});atlas.addEventListener("pointerdown",function(event){if(event.target.closest(".word-node"))return;drag={x:event.clientX-offsetX,y:event.clientY-offsetY};atlas.setPointerCapture(event.pointerId);atlas.classList.add("dragging")});atlas.addEventListener("pointermove",function(event){if(!drag)return;offsetX=event.clientX-drag.x;offsetY=event.clientY-drag.y;transformWorld()});atlas.addEventListener("pointerup",function(){drag=null;atlas.classList.remove("dragging")});atlas.addEventListener("pointercancel",function(){drag=null;atlas.classList.remove("dragging")});

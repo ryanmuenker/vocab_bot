@@ -215,19 +215,29 @@ describe("entry, capture, and hint formatting", () => {
   });
 
   it("returns the complete stored example as a hint", () => {
-    expect(formatHint(WORD)).toBe(
+    expect(formatHint(studyContext())).toBe(
       "Hint: The committee remained obdurate despite new evidence.",
     );
   });
 
   it("uses the first stored sense for a multi-sense hint", () => {
-    expect(formatHint(MULTI_SENSE_WORD)).toBe(
+    expect(formatHint(studyContext({ entry: MULTI_SENSE_WORD }))).toBe(
       "Hint: The committee remained obdurate despite new evidence.",
     );
   });
 });
 
 describe("study prompt formatting", () => {
+  it("uses only the selected reverse sense and hides the answer or falls back to its part of speech", () => {
+    const reverse = (exampleSentence: string) => studyContext({
+      direction: CardDirection.REVERSE,
+      entry: MULTI_WORD,
+      sense: { ...SECOND_SENSE, exampleSentence },
+    });
+    expect(formatHint(reverse("Pro-forma or PRO FORMA?"))).toBe("Hint: ____ or ____?");
+    expect(formatHint(reverse("An unrelated example."))).toBe("Hint: adjective.");
+  });
+
   it("formats current, total, backlog, and tail retry exactly", () => {
     const current = studyContext();
     const retry = studyContext({ retry: true });

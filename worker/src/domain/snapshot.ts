@@ -475,7 +475,6 @@ function validColumn(value: unknown, column: Column): boolean {
 function parseTable(value: unknown, columns: readonly Column[]): Record<string, unknown>[] | null {
   if (!Array.isArray(value)) return null;
   const names = columns.map(([json]) => json);
-  const rows: Record<string, unknown>[] = [];
   let previous = -1;
   for (const item of value) {
     const row = record(item);
@@ -486,9 +485,8 @@ function parseTable(value: unknown, columns: readonly Column[]): Record<string, 
     const { id } = row;
     if (typeof id !== "number" || id <= previous) return null;
     previous = id;
-    rows.push(row);
   }
-  return rows;
+  return value;
 }
 
 function ids(rows: readonly { readonly id: number }[]): Set<number> {
@@ -774,10 +772,33 @@ export function canonicalizeJcs(value: unknown): string {
 }
 
 export async function sha256Snapshot(snapshot: SnapshotImport): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(canonicalizeJcs(snapshot)),
-  );
+  const workerCrypto = crypto as Crypto & { DigestStream: typeof DigestStream };
+  const stream = new workerCrypto.DigestStream("SHA-256");
+  const writer = stream.getWriter();
+  const encoder = new TextEncoder();
+  let batch = "{";
+  const entries = Object.entries(snapshot).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  for (const [index, [key, value]] of entries.entries()) {
+    if (index > 0) batch += ",";
+    batch += `${JSON.stringify(key)}:`;
+    if (!Array.isArray(value)) {
+      batch += canonicalizeJcs(value);
+      continue;
+    }
+    batch += "[";
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) batch += ",";
+      batch += canonicalizeJcs(value[i]);
+      if (batch.length >= 64 * 1024) {
+        await writer.write(encoder.encode(batch));
+        batch = "";
+      }
+    }
+    batch += "]";
+  }
+  await writer.write(encoder.encode(batch + "}"));
+  await writer.close();
+  const digest = await stream.digest;
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
@@ -800,43 +821,67 @@ export function summarizeSnapshot(snapshot: SnapshotV3, sha256: string): Snapsho
   return { ...counts, sha256 } as SnapshotSummary;
 }
 
+function readTable<T extends readonly Column[]>(
+  storage: DurableObjectStorage, table: string, columns: T,
+): RowOf<T>[] {
+  const query = `SELECT ${columns.map(([, column]) => column).join(", ")} FROM ${table} ORDER BY id`;
+  return Array.from(storage.sql.exec<Record<string, string | number | null>>(query), (raw) => {
+    const row: Record<string, unknown> = {};
+    for (const [json, column, kind] of columns) {
+      const value = raw[column] ?? null;
+      row[json] =
+        typeof value === "number" && (kind === "real" || kind === "realNull")
+          ? encodeReal(value)
+          : value;
+    }
+    return row as RowOf<T>;
+  });
+}
+
 /** Read the whole v6 state out of Durable Object SQLite. */
 export function readSnapshot(storage: DurableObjectStorage): SnapshotV3 {
   const snapshot: Record<string, unknown> = { formatVersion: 3 };
   for (const { key, table, columns } of TABLES) {
-    const query = `SELECT ${columns.map(([, column]) => column).join(", ")} FROM ${table} ORDER BY id`;
-    snapshot[key] = Array.from(
-      storage.sql.exec<Record<string, string | number | null>>(query),
-    ).map((raw) => {
-      const row: Record<string, unknown> = {};
-      for (const [json, column, kind] of columns) {
-        const value = raw[column] ?? null;
-        row[json] =
-          typeof value === "number" && (kind === "real" || kind === "realNull")
-            ? encodeReal(value)
-            : value;
-      }
-      return row;
-    });
+    snapshot[key] = readTable(storage, table, columns);
   }
   const parsed = parseSnapshot(snapshot);
   if (parsed === null) throw new TypeError("Stored state is not a valid SnapshotV3");
   return parsed;
 }
 
+export class SnapshotConflict extends Error {}
+
+export async function restoreSnapshot(
+  storage: DurableObjectStorage,
+  snapshot: SnapshotV3,
+  normalizeCards: () => void,
+): Promise<SnapshotSummary> {
+  const cards = storage.transactionSync(() => {
+    writeSnapshot(storage, snapshot);
+    normalizeCards();
+    return readTable(storage, "vocabulary_cards", CARD_COLUMNS);
+  });
+  const restored = { ...snapshot, cards };
+  return summarizeSnapshot(restored, await sha256Snapshot(restored));
+}
+
 /** Write a validated snapshot into otherwise empty Durable Object SQLite. */
 export function writeSnapshot(storage: DurableObjectStorage, snapshot: SnapshotV3): void {
   storage.transactionSync(() => {
     const sql = storage.sql;
+    if (sql.exec("SELECT 1 FROM inbox_events LIMIT 1").toArray().length) {
+      throw new SnapshotConflict("snapshot import requires empty inbox");
+    }
+    for (const { table } of TABLES) {
+      if (sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) {
+        throw new SnapshotConflict("snapshot import requires empty storage");
+      }
+    }
     // study_queue.completed_attempt_id and review_attempts.queue_item_id form
     // a cycle, so no insert order satisfies both. parseSnapshot already proved
     // every reference resolves, leaving the commit-time check to confirm it.
-    Array.from(sql.exec("PRAGMA defer_foreign_keys = ON"));
-    for (const { table } of TABLES) {
-      if (sql.exec<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`).one().count !== 0) {
-        throw new Error("snapshot import requires empty storage");
-      }
-    }
+    sql.exec("PRAGMA defer_foreign_keys = ON");
+    sql.exec("CREATE INDEX restore_queue_attempt ON study_queue(completed_attempt_id)");
     for (const { key, table, columns } of TABLES) {
       const query =
         `INSERT INTO ${table} (${columns.map(([, column]) => column).join(", ")}) ` +
@@ -845,7 +890,7 @@ export function writeSnapshot(storage: DurableObjectStorage, snapshot: SnapshotV
       // has no index signature, so widen once here rather than per access.
       const rows = snapshot[key] as readonly Record<string, string | number | null>[];
       for (const row of rows) {
-        Array.from(sql.exec(
+        sql.exec(
           query,
           ...columns.map(([json, , kind]) => {
             const value = row[json] ?? null;
@@ -853,8 +898,12 @@ export function writeSnapshot(storage: DurableObjectStorage, snapshot: SnapshotV
               ? decodeReal(value)
               : value;
           }),
-        ));
+        );
       }
+    }
+    sql.exec("DROP INDEX restore_queue_attempt");
+    if (!sql.exec("PRAGMA foreign_key_check").next().done) {
+      throw new TypeError("Invalid snapshot foreign key");
     }
   });
 }

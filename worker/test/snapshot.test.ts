@@ -9,11 +9,13 @@ import {
   parseVerifiedEnvelope,
   readSnapshot,
   sha256Snapshot,
+  SnapshotConflict,
   summarizeSnapshot,
   writeSnapshot,
   type SnapshotV2,
   type SnapshotV3,
 } from "../src/domain/snapshot";
+import { readSnapshotEnvelope } from "../src/domain/snapshot-stream";
 import { initializeSchema } from "../src/storage/schema";
 
 /** Exercises every v6 table, both card directions, and preserved v4 history. */
@@ -414,7 +416,7 @@ describe("SnapshotV3 and JCS", () => {
       const exported = readSnapshot(state.storage);
       expect(exported).toEqual(SNAPSHOT);
       expect(canonicalizeJcs(exported)).toBe(canonicalizeJcs(SNAPSHOT));
-      expect(() => writeSnapshot(state.storage, SNAPSHOT)).toThrow(/empty storage/u);
+      expect(() => writeSnapshot(state.storage, SNAPSHOT)).toThrow(SnapshotConflict);
     });
   });
 
@@ -470,6 +472,81 @@ describe("SnapshotV3 and JCS", () => {
       sha256: await sha256Snapshot(SNAPSHOT),
       snapshot: legacy,
     })).resolves.toBeNull();
+  });
+
+  it("verifies streamed v2 and v3 snapshots across UTF-8, escape and row boundaries", async () => {
+    for (const snapshot of [legacySnapshot(), SNAPSHOT]) {
+      const sha256 = await sha256Snapshot(snapshot);
+      const bytes = new TextEncoder().encode(JSON.stringify({ snapshot, sha256 }, null, 2));
+      let offset = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= bytes.length) controller.close();
+          else {
+            controller.enqueue(bytes.subarray(offset, offset + 1));
+            offset++;
+          }
+        },
+      });
+      const decoded = await readSnapshotEnvelope(body);
+      expect(decoded).toEqual({ snapshot, sha256 });
+      const restored = stub();
+      const summary = await restored.importSnapshotEnvelope(new Response(bytes).body!);
+      const exported = await restored.exportSnapshot();
+      expect(exported).toEqual(parseSnapshot(snapshot));
+      expect(summary).toEqual(summarizeSnapshot(exported!, await sha256Snapshot(exported!)));
+    }
+  });
+
+  it("rolls back failed card normalization and returns the normalized digest on retry", async () => {
+    const target = stub();
+    const card = { ...SNAPSHOT.cards[1], id: 22, senseId: 12, introducedLocalDate: "2026-07-22" };
+    const snapshot = { ...SNAPSHOT, cards: [...SNAPSHOT.cards, card] };
+    const expected = { ...SNAPSHOT, cards: [...SNAPSHOT.cards, { ...card, introducedLocalDate: null }] };
+    const body = JSON.stringify({ sha256: await sha256Snapshot(snapshot), snapshot });
+    await runInDurableObject(target, async (instance, state) => {
+      state.storage.sql.exec(`CREATE TRIGGER reject_normalization BEFORE UPDATE ON vocabulary_cards
+                              BEGIN SELECT RAISE(ABORT, 'normalization failed'); END`);
+      await expect(instance.importSnapshotEnvelope(new Response(body).body!)).rejects.toThrow(/normalization failed/u);
+      expect(readSnapshot(state.storage).entries).toEqual([]);
+      state.storage.sql.exec("DROP TRIGGER reject_normalization");
+    });
+    expect(await target.importSnapshotEnvelope(new Response(body).body!))
+      .toEqual(summarizeSnapshot(expected, await sha256Snapshot(expected)));
+    expect(await target.exportSnapshot()).toEqual(expected);
+  });
+
+  it("rolls back a late SQL failure and rejects invalid references even with a matching digest", async () => {
+    const target = stub();
+    const invalid = { ...SNAPSHOT, answerDrafts: [{ ...SNAPSHOT.answerDrafts[0], promptId: 9999 }] };
+    const body = new Response(JSON.stringify({ sha256: await sha256Snapshot(invalid), snapshot: invalid })).body!;
+    expect(await target.importSnapshotEnvelope(body)).toBe("invalid");
+    await runInDurableObject(target, (_, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`CREATE TRIGGER reject_restore BEFORE INSERT ON review_attempts
+                BEGIN SELECT RAISE(ABORT, 'late failure'); END`);
+      expect(() => writeSnapshot(state.storage, SNAPSHOT)).toThrow(/late failure/u);
+      expect(readSnapshot(state.storage).entries).toEqual([]);
+      sql.exec("DROP TRIGGER reject_restore");
+      writeSnapshot(state.storage, SNAPSHOT);
+      expect(sql.exec("PRAGMA foreign_key_check").toArray()).toEqual([]);
+      expect(readSnapshot(state.storage)).toEqual(SNAPSHOT);
+    });
+  });
+
+  it("refuses imports with only inbox state, and never ingests a truncated or malformed stream", async () => {
+    const target = stub();
+    const hash = await sha256Snapshot(SNAPSHOT);
+    const body = JSON.stringify({ snapshot: SNAPSHOT, sha256: hash });
+    for (const bad of [body.slice(0, -1), body.replace("],", ",],"), body + "{}", new Uint8Array([0xff])]) {
+      expect(await target.importSnapshotEnvelope(new Response(bad).body!)).toBe("invalid");
+    }
+    await runInDurableObject(target, (_, state) => {
+      state.storage.sql.exec(`INSERT INTO inbox_events (dedupe_key, kind, status, created_at, updated_at)
+        VALUES ('prior', 'telegram', 'completed', '2026-07-20T00:00:00Z', '2026-07-20T00:00:00Z')`);
+    });
+    expect(await target.importSnapshotEnvelope(new Response(body).body!)).toBe("conflict");
+    expect((await target.exportSnapshot())?.entries).toEqual([]);
   });
 
   it("refuses v4 snapshots, non-canonical reals, and dangling references", () => {

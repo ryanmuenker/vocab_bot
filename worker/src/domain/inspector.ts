@@ -22,6 +22,7 @@ export interface InspectorCard {
   readonly state: "new" | "review" | "relearning";
   readonly stability: number | null;
   readonly effectiveDueAt: string;
+  readonly buried: boolean;
   readonly lastReviewAt: string | null;
   readonly repetitions: number;
   readonly lapses: number;
@@ -45,6 +46,7 @@ export interface InspectorEntry {
   readonly lastReviewed: string | null;
   readonly status: InspectorStatus;
   readonly due: boolean;
+  readonly nextDueAt: string | null;
   readonly weakestStability: number | null;
   readonly senses: readonly InspectorSense[];
   readonly cards: readonly InspectorCard[];
@@ -60,6 +62,7 @@ export interface InspectorImageSummary {
 
 export interface InspectorData {
   readonly generatedAt: string;
+  readonly timeZone: string;
   readonly memorizedStabilityDays: number;
   readonly summary: {
     readonly total: number;
@@ -99,6 +102,7 @@ interface CardRow extends SqlRow {
   state: "new" | "review" | "relearning";
   stability: number | null;
   effective_due_at: string;
+  buried_until_local_date: string | null;
   last_review_at: string | null;
   repetitions: number;
   lapses: number;
@@ -139,7 +143,15 @@ function grouped<T extends { readonly entry_id: number }>(rows: Iterable<T>): Ma
 export function readInspectorData(
   storage: DurableObjectStorage,
   nowUtc: string,
+  timeZone = "Asia/Kuala_Lumpur",
 ): InspectorData {
+  const nowTimestamp = Date.parse(nowUtc);
+  const fields: Record<string, string> = {};
+  const dateFormat = new Intl.DateTimeFormat("en-US", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+  });
+  for (const part of dateFormat.formatToParts(nowTimestamp)) fields[part.type] = part.value;
+  const today = `${fields.year}-${fields.month}-${fields.day}`;
   const entryRows = Array.from(storage.sql.exec<EntryRow>(
     `SELECT id, display_text, normalized_text, date_added, last_reviewed
        FROM vocabulary_entries
@@ -152,14 +164,16 @@ export function readInspectorData(
   ));
   const cardRows = grouped(storage.sql.exec<CardRow>(
     `SELECT id, entry_id, sense_id, direction, state, stability, effective_due_at,
-            last_review_at, repetitions, lapses
+            buried_until_local_date, last_review_at, repetitions, lapses
        FROM vocabulary_cards
       ORDER BY entry_id, id`,
   ));
   const attemptRows = grouped(storage.sql.exec<AttemptRow>(
-    `SELECT id, entry_id, card_id, direction, source, rating, evaluator_grade, reviewed_at
+    `SELECT recent.id, entry_id, card_id, direction,
+            CASE WHEN source = 'review' THEN COALESCE(s.mode, source) ELSE source END AS source,
+            rating, evaluator_grade, reviewed_at
        FROM (
-         SELECT a.id, c.entry_id, a.card_id, c.direction, a.source, a.rating,
+         SELECT a.id, c.entry_id, a.card_id, c.direction, a.source, a.session_id, a.rating,
                 a.evaluator_grade, a.reviewed_at,
                 ROW_NUMBER() OVER (
                   PARTITION BY c.entry_id
@@ -167,9 +181,10 @@ export function readInspectorData(
                 ) AS entry_rank
            FROM review_attempts a
            JOIN vocabulary_cards c ON c.id = a.card_id
-       )
+       ) recent
+       LEFT JOIN study_sessions s ON s.id = recent.session_id
       WHERE entry_rank <= 3
-      ORDER BY entry_id, reviewed_at DESC, id DESC`,
+      ORDER BY entry_id, reviewed_at DESC, recent.id DESC`,
   ));
   const imageAssociationSummary = Array.from(
     storage.sql.exec<ImageAssociationSummaryRow>(
@@ -194,7 +209,6 @@ export function readInspectorData(
     backfillFailures[row.status] = row.count;
   }
 
-  const nowTimestamp = Date.parse(nowUtc);
   const summary = { total: entryRows.length, unseen: 0, learning: 0, memorized: 0, due: 0 };
   const entries = entryRows.map((entry): InspectorEntry => {
     const rawCards = cardRows.get(entry.id) ?? [];
@@ -205,26 +219,42 @@ export function readInspectorData(
       state: card.state,
       stability: card.stability,
       effectiveDueAt: card.effective_due_at,
+      buried: card.buried_until_local_date !== null && card.buried_until_local_date >= today,
       lastReviewAt: card.last_review_at,
       repetitions: card.repetitions,
       lapses: card.lapses,
     }));
-    const unseen = cards.length === 0 || cards.every((card) => card.repetitions === 0);
-    const memorized = !unseen && cards.every(
-      (card) => card.state === "review" &&
-        card.stability !== null &&
-        card.stability >= MEMORIZED_STABILITY_DAYS,
-    );
-    const status: InspectorStatus = unseen ? "unseen" : memorized ? "memorized" : "learning";
-    const due = cards.some((card) => Date.parse(card.effectiveDueAt) <= nowTimestamp);
+    let nextDueAt: string | null = null;
+    let nextDueTimestamp = Infinity;
+    let lastReviewed: string | null = null;
+    let lastReviewTimestamp = -Infinity;
     let weakestStability: number | null = null;
+    let memorized = true;
     for (const card of cards) {
+      if (card.state !== "review" || card.stability === null ||
+          card.stability < MEMORIZED_STABILITY_DAYS) memorized = false;
+      if (card.lastReviewAt !== null) {
+        const timestamp = Date.parse(card.lastReviewAt);
+        if (timestamp > lastReviewTimestamp) {
+          lastReviewed = card.lastReviewAt;
+          lastReviewTimestamp = timestamp;
+        }
+      }
+      if (card.state !== "new" && !card.buried) {
+        const timestamp = Date.parse(card.effectiveDueAt);
+        if (timestamp < nextDueTimestamp) {
+          nextDueAt = card.effectiveDueAt;
+          nextDueTimestamp = timestamp;
+        }
+      }
       if (card.stability !== null &&
           (weakestStability === null || card.stability < weakestStability)) {
         weakestStability = card.stability;
       }
     }
 
+    const status: InspectorStatus = lastReviewed === null ? "unseen" : memorized ? "memorized" : "learning";
+    const due = nextDueTimestamp <= nowTimestamp;
     summary[status] += 1;
     if (due) summary.due += 1;
 
@@ -233,9 +263,10 @@ export function readInspectorData(
       displayText: entry.display_text,
       normalizedText: entry.normalized_text,
       dateAdded: entry.date_added,
-      lastReviewed: entry.last_reviewed,
+      lastReviewed: lastReviewed ?? entry.last_reviewed,
       status,
       due,
+      nextDueAt,
       weakestStability,
       senses: (senseRows.get(entry.id) ?? []).map((sense): InspectorSense => ({
         id: sense.id,
@@ -259,6 +290,7 @@ export function readInspectorData(
 
   return {
     generatedAt: nowUtc,
+    timeZone,
     memorizedStabilityDays: MEMORIZED_STABILITY_DAYS,
     summary,
     images: {

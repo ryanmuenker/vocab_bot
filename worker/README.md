@@ -37,6 +37,23 @@ Either lane borrows unused capacity from the other. Explicit directional tests
 bypass this daily quota but still require five eligible distinct words; reverse
 tests respect the introduction gap. Forward tests are unchanged.
 
+## Studying in Telegram
+
+Tap **Hint** for an example or **Show answer** to reveal the answer and count
+it as Again. Reverse hints mask the word in the selected sense's example or
+give the part of speech when the example can't be masked. After a correct
+answer, choose **Hard**, **Good**, or **Easy**. Partial answers offer **Again**
+or **Hard**. You can still type these replies. Buttons are specific to the
+message: a late or repeated tap cannot answer the next question.
+
+Stop between cards by leaving the next question unanswered. Send `/review`
+to resume; newly due cards can join the queue. Use `/pause` before looking
+up words during a review.
+
+When configuring Telegram's `setWebhook`, include both `message` and
+`callback_query` in `allowed_updates`. Omitting the field keeps the previous
+subscription, which may exclude buttons.
+
 ## Delivery safety
 
 A Worker sees Telegram's HTTP response inline, so it needs no receipt hook. The
@@ -89,7 +106,7 @@ look up or resend an image.
 
 When an incorrect study answer automatically advances and has a saved image
 intent, delivery is ordered as feedback, optional image, then the next question
-in a separate message after a 1.5-second pause. The pause starts after the image
+in a separate message after a short pause. The pause starts after the image
 attempt finishes, including any cached-file fallback. Image failure does not
 block the next question, which becomes answerable only after its text is sent.
 The persisted text cursor prevents a retry or restart from replaying the reveal
@@ -260,15 +277,17 @@ curl -X POST https://<worker-host>/admin/delete-entries \
 The deletion transaction removes the complete aggregate, including cards,
 prompts, attempts, and queued work, then advances any unaffected active
 session. The inspector exposes the same operation under the selected entry's
-**Maintenance** section with a permanent-action confirmation.
+**Maintenance** section with a permanent-action confirmation. It submits the
+selected `id` and exact `displayText`, so even legacy apostrophe twins can be
+deleted individually. Refresh the inspector if the selection has changed (409).
 
 ## Migrating an existing library
 
-`scripts/export_cloudflare.py` and `scripts/import_cloudflare.py` move a v5
-SQLite database in and out of the Worker. The envelope is snapshot format
-version 2 and carries entries, senses, cards, study sessions, queue, prompts,
-delivery attempts, answer drafts, review attempts, and the preserved legacy
-audit rows, under a sha256 digest that both runtimes compute identically.
+`scripts/export_cloudflare.py` and `scripts/import_cloudflare.py` move a v6
+SQLite database in and out of the Worker. Snapshot format 3 includes entries,
+senses, cards, sessions, queues, prompts, delivery attempts, drafts, review
+history, images and backfill attempts under a shared SHA-256 digest. The
+Worker also accepts legacy format 2 snapshots without image data.
 
 ```bash
 # From the repository root, against a quiesced database.
@@ -279,11 +298,15 @@ audit rows, under a sha256 digest that both runtimes compute identically.
 curl -X POST https://<worker-host>/admin/import \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
-  --data @/tmp/vocab-snapshot.json
+  --data-binary @/tmp/vocab-snapshot.json
 ```
 
-Import refuses a non-empty inbox and rejects a digest mismatch. Stop the Hermes
-gateway and every cron or ticker process before exporting; the two deployments
+Import accepts up to 32 MiB of JSON and requires an empty library and inbox.
+A digest mismatch is rejected before restoration. The restored digest may differ
+after upgrading old data or releasing stranded introductions for review. Keep
+the original export until you verify the returned counts and restored state.
+Stop the Hermes gateway and every cron or ticker process before exporting;
+the two deployments
 must never run against the same library at once, because each is an independent
 scheduling authority.
 

@@ -76,6 +76,18 @@ const MAX_REVERSE_CARDS_PER_ENTRY = 3;
 const SEMANTIC_TOKEN_PATTERN = /[\p{Letter}\p{Number}]+/gu;
 const NO_PROTECTED_REVERSE_SENSES: ReadonlySet<number> = new Set();
 const REVERSE_CARD_CAP_MIGRATION = "reverse-card-cap-v1";
+const INTRODUCTION_MIGRATION = "stranded-introductions-v1";
+
+// Only unanswered original occurrences carry over from an exited review.
+// A skipped retry after /replay is not a carryover.
+const EXIT_CARRYOVER = `q.status = 'skipped'
+  AND q.retry_of_queue_item_id IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM study_queue completed
+    WHERE completed.session_id = q.session_id
+      AND completed.card_id = q.card_id
+      AND completed.status = 'completed'
+  )`;
 
 const IMMUTABLE_HISTORY_DELETE_TRIGGERS = [
   "prompt_delivery_attempts_immutable_delete",
@@ -724,17 +736,19 @@ export class VocabularyStore {
   attachEntryImageReceipt(
     entryId: number,
     receipt: EntryImageReceipt,
+    expectedPhotoUrl: string,
     now = new Date(),
   ): boolean {
     all(
       this.sql.exec(
         `UPDATE vocabulary_entry_images
          SET telegram_file_id = ?, telegram_file_unique_id = ?, updated_at = ?
-         WHERE entry_id = ? AND photo_url IS NOT NULL AND telegram_file_id IS NULL`,
+         WHERE entry_id = ? AND photo_url = ? AND telegram_file_id IS NULL`,
         receipt.telegramFileId,
         receipt.telegramFileUniqueId,
         isoTimestamp(now),
         entryId,
+        expectedPhotoUrl,
       ),
     );
     return (
@@ -742,14 +756,15 @@ export class VocabularyStore {
     ) === 1;
   }
 
-  clearEntryImageReceipt(entryId: number, now = new Date()): void {
+  clearEntryImageReceipt(entryId: number, expectedPhotoUrl: string, now = new Date()): void {
     all(
       this.sql.exec(
         `UPDATE vocabulary_entry_images
          SET telegram_file_id = NULL, telegram_file_unique_id = NULL, updated_at = ?
-         WHERE entry_id = ? AND telegram_file_id IS NOT NULL`,
+         WHERE entry_id = ? AND photo_url = ? AND telegram_file_id IS NOT NULL`,
         isoTimestamp(now),
         entryId,
+        expectedPhotoUrl,
       ),
     );
   }
@@ -833,6 +848,19 @@ export class VocabularyStore {
     return { totalEntries, associatedEntries, neverAttemptedEntries, attempts };
   }
 
+  /** Match the literal displayed row, not a folded equivalent or a reused id. */
+  deleteEntryById(id: number, expectedDisplayText: string): DeleteEntriesResult {
+    return this.storage.transactionSync(() => {
+      const row = oneOrNull(this.sql.exec<{ normalized_text: string }>(
+        "SELECT normalized_text FROM vocabulary_entries WHERE id = ? AND display_text = ?",
+        id,
+        expectedDisplayText,
+      ));
+      if (row === null) return { deleted: [], notFound: [expectedDisplayText] };
+      return this.deleteEntries([row.normalized_text]);
+    });
+  }
+
   /**
    * Permanently delete complete entry aggregates by exact normalized text.
    *
@@ -883,6 +911,11 @@ export class VocabularyStore {
       ).map(({ session_id: sessionId }) => sessionId);
 
       all(this.sql.exec("PRAGMA defer_foreign_keys = ON"));
+      all(this.sql.exec(
+        `UPDATE inbox_events SET photo_entry_id = NULL
+         WHERE photo_entry_id IN (${entryPlaceholders})`,
+        ...entryIds,
+      ));
       all(
         this.sql.exec(
           `UPDATE inbox_events
@@ -1012,25 +1045,56 @@ export class VocabularyStore {
     this.storage.transactionSync(() => this.insertCards(entryId, now));
   }
 
-  /** Repair the historical sibling-introduction bug only during explicit maintenance. */
+  /** Repair historical introductions only when no practice or live work exists. */
   repairUnqueuedIntroductions(): number {
+    return this.storage.transactionSync(() => this.releaseIntroductions());
+  }
+
+  /**
+   * During maintenance, only touch cards with no attempts and either no queue
+   * history or exclusively skipped occurrences. On a session transition we
+   * also know which skipped cards replay restored to new despite an audit row.
+   */
+  private releaseIntroductions(sessionId?: number): number {
+    const scope = sessionId === undefined
+      ? `NOT EXISTS (SELECT 1 FROM review_attempts a WHERE a.card_id = c.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM study_queue q WHERE q.card_id = c.id AND q.status = 'completed'
+         )`
+      : `c.id IN (SELECT card_id FROM study_queue WHERE session_id = ? AND status = 'skipped')`;
+    all(this.sql.exec(
+      `UPDATE vocabulary_cards AS c
+       SET introduced_local_date = NULL
+       WHERE c.state = 'new' AND c.repetitions = 0 AND c.introduced_local_date IS NOT NULL
+         AND ${scope}
+         AND NOT EXISTS (
+           SELECT 1 FROM study_queue q WHERE q.card_id = c.id AND (
+             q.status IN ('current', 'queued') OR (
+               q.session_id = (
+                 SELECT id FROM (
+                   SELECT id, status FROM study_sessions WHERE mode = 'review' ORDER BY id DESC LIMIT 1
+                 ) WHERE status = 'exited'
+               ) AND ${EXIT_CARRYOVER}
+             )
+           )
+         )`,
+      ...(sessionId === undefined ? [] : [sessionId]),
+    ));
+    return this.sql.exec<{ count: number }>("SELECT changes() AS count").one().count;
+  }
+
+  runIntroductionMaintenance(): number {
     return this.storage.transactionSync(() => {
-      all(
-        this.sql.exec(
-          `UPDATE vocabulary_cards
-           SET introduced_local_date = NULL
-           WHERE state = 'new'
-             AND repetitions = 0
-             AND introduced_local_date IS NOT NULL
-             AND NOT EXISTS (
-               SELECT 1 FROM study_queue
-               WHERE study_queue.card_id = vocabulary_cards.id
-             )`,
-        ),
-      );
-      return oneOrNull(
-        this.sql.exec<{ count: number }>("SELECT changes() AS count"),
-      )?.count ?? 0;
+      const pending = oneOrNull(this.sql.exec<{ pending: number }>(
+        `SELECT 1 AS pending WHERE NOT EXISTS (
+           SELECT 1 FROM maintenance_migrations WHERE name = ?
+         ) AND EXISTS (SELECT 1 FROM vocabulary_cards)`,
+        INTRODUCTION_MIGRATION,
+      ));
+      if (pending === null) return 0;
+      const repaired = this.releaseIntroductions();
+      this.recordMaintenance(INTRODUCTION_MIGRATION);
+      return repaired;
     });
   }
 
@@ -1048,23 +1112,26 @@ export class VocabularyStore {
     );
     if (hasCards === null) return 0;
     const deleted = this.pruneUntouchedReverseCards();
-    this.recordReverseCardCapMaintenance();
+    this.recordMaintenance(REVERSE_CARD_CAP_MIGRATION);
     return deleted;
   }
 
   /** Normalize imported card state even when this database was migrated before. */
   normalizeImportedCards(): void {
-    this.repairUnqueuedIntroductions();
-    this.pruneUntouchedReverseCards();
-    this.recordReverseCardCapMaintenance();
+    this.storage.transactionSync(() => {
+      this.releaseIntroductions();
+      this.pruneUntouchedReverseCards();
+      this.recordMaintenance(INTRODUCTION_MIGRATION);
+      this.recordMaintenance(REVERSE_CARD_CAP_MIGRATION);
+    });
   }
 
-  private recordReverseCardCapMaintenance(): void {
+  private recordMaintenance(name: string): void {
     all(
       this.sql.exec(
         `INSERT OR IGNORE INTO maintenance_migrations (name, applied_at)
          VALUES (?, ?)`,
-        REVERSE_CARD_CAP_MIGRATION,
+        name,
         isoTimestamp(new Date()),
       ),
     );
@@ -1218,6 +1285,8 @@ export class VocabularyStore {
         }
         const sessionId = this.insertSession(StudyMode.REVIEW, now, today);
         this.enqueueCards(sessionId, cards, today, carryover.introductionDates);
+        // Buried carryovers not admitted this time lose their last route back.
+        if (carryover.sessionId !== null) this.releaseIntroductions(carryover.sessionId);
         this.promoteFirstQueued(sessionId);
         return {
           status: StudyStartStatus.STARTED,
@@ -1238,13 +1307,22 @@ export class VocabularyStore {
       return this.storage.transactionSync<StudyStartResult>(() => {
         const open = this.openSession();
         if (open !== null) {
-          return open.mode === mode
-            ? {
-                status: StudyStartStatus.RESUMED,
-                snapshot: this.buildSnapshot(open.id),
-                availableCount: null,
-              }
-            : { status: StudyStartStatus.CONFLICT, snapshot: null, availableCount: null };
+          if (open.mode !== mode) {
+            return { status: StudyStartStatus.CONFLICT, snapshot: null, availableCount: null };
+          }
+          if (open.status === StudySessionStatus.INTERRUPTED) {
+            // Imported pre-card tests have queued questions but no current one.
+            if (oneOrNull(this.sql.exec<{ id: number }>(
+              "SELECT id FROM study_queue WHERE session_id = ? AND status = 'current'",
+              open.id,
+            )) === null) this.promoteFirstQueued(open.id);
+            all(this.sql.exec("UPDATE study_sessions SET status = 'active' WHERE id = ?", open.id));
+          }
+          return {
+            status: StudyStartStatus.RESUMED,
+            snapshot: this.buildSnapshot(open.id),
+            availableCount: null,
+          };
         }
         const cards = this.selectCards(now, {
           maximumCount: TEST_REQUIRED_CARDS,
@@ -1322,6 +1400,7 @@ export class VocabularyStore {
             session.id,
           ),
         );
+        this.releaseIntroductions(session.id);
         return StudyMutationStatus.COMPLETED;
       });
     } catch {
@@ -1436,8 +1515,8 @@ export class VocabularyStore {
   }
 
   /**
-   * Claim an outbound send for a prepared prompt. The attempt has no receipt
-   * yet, which is exactly what marks the prompt as in flight.
+   * Audit a send intent. Only the ready inbox event owns the outbound work;
+   * an intent without a receipt can outlive a restore or a terminal failure.
    */
   recordDeliveryIntent(promptId: number, record: DeliveryRecord): boolean {
     if (record.deliveryId.length === 0 || record.contentFingerprint.length === 0) return false;
@@ -1626,7 +1705,7 @@ export class VocabularyStore {
     }
   }
 
-  /** A prepared prompt whose latest delivery attempt has no receipt yet. */
+  /** Only a ready inbox event can still deliver the active prepared prompt. */
   inFlightDelivery(): boolean {
     try {
       return (
@@ -1635,11 +1714,9 @@ export class VocabularyStore {
             `SELECT 1 AS present FROM study_prompts p
              JOIN study_sessions s ON s.id = p.session_id
              JOIN study_queue q ON q.id = p.queue_item_id
-             JOIN prompt_delivery_attempts a ON a.id = (
-               SELECT MAX(id) FROM prompt_delivery_attempts WHERE prompt_id = p.id
-             )
+             JOIN inbox_events e ON e.prepared_target_id = p.id
              WHERE s.status = 'active' AND q.status = 'current'
-               AND p.status = 'prepared' AND a.receipt_at IS NULL
+               AND p.status = 'prepared' AND e.status = 'ready'
              LIMIT 1`,
           ),
         ) !== null
@@ -1655,14 +1732,14 @@ export class VocabularyStore {
     try {
       return (
         oneOrNull(
-          // An ISO timestamp sorts below the bare date `today` exactly when its
-          // date part does, so the due index answers this without a scan.
+          // A whole-second prefix excludes midnight itself at any stored
+          // fractional precision while retaining the effective-due index.
           this.sql.exec<{ present: number }>(
             `SELECT 1 AS present FROM vocabulary_cards
              WHERE state != 'new' AND effective_due_at < ?
                AND (buried_until_local_date IS NULL OR buried_until_local_date < ?)
              LIMIT 1`,
-            today,
+            localMidnightUtc(today, this.timeZone).toISOString().slice(0, 19),
             today,
           ),
         ) !== null
@@ -1865,13 +1942,21 @@ export class VocabularyStore {
           throw new StaleWrite();
         }
 
+        this.refreshEntryReview(row.entry_id);
         const today = localDate(now, this.timeZone);
         // One answer settles the whole entry for today: its siblings are buried
         // without touching their due times.
         all(
           this.sql.exec(
-            "UPDATE vocabulary_cards SET buried_until_local_date = ? WHERE entry_id = ? AND id != ?",
+            `UPDATE vocabulary_cards
+             SET buried_until_local_date = ?,
+                 introduced_local_date = CASE WHEN state = 'new' AND EXISTS (
+                   SELECT 1 FROM study_queue q WHERE q.card_id = vocabulary_cards.id
+                     AND q.session_id = ? AND q.status = 'queued'
+                 ) THEN NULL ELSE introduced_local_date END
+             WHERE entry_id = ? AND id != ?`,
             today,
+            row.session_id,
             row.entry_id,
             row.card_id,
           ),
@@ -2202,7 +2287,23 @@ export class VocabularyStore {
         cardId,
       ),
     );
+    this.refreshEntryReview(card.entry_id);
     return true;
+  }
+
+  /** Replay can roll back the latest practice or leave only a reviewed sibling. */
+  private refreshEntryReview(entryId: number): void {
+    all(this.sql.exec(
+      `UPDATE vocabulary_entries
+       SET (last_reviewed, review_status) = (
+         SELECT last_review_at, CASE WHEN last_review_at IS NULL THEN 'new' ELSE 'reviewed' END
+         FROM vocabulary_cards WHERE entry_id = ?
+         ORDER BY julianday(last_review_at) DESC LIMIT 1
+       )
+       WHERE id = ?`,
+      entryId,
+      entryId,
+    ));
   }
 
   /**
@@ -2436,7 +2537,7 @@ export class VocabularyStore {
        LEFT JOIN review_attempts a ON a.card_id = c.id
        WHERE c.direction = 'reverse' ${pendingFilter}
        GROUP BY c.id
-       HAVING c.state != 'new' OR c.introduced_local_date IS NOT NULL OR COUNT(a.id) > 0`,
+       HAVING c.state != 'new' OR c.introduced_local_date IS NOT NULL`,
     );
     for (const row of introduced) {
       // Count each committed sense once, not each retry. Actual first practice
@@ -2631,6 +2732,7 @@ export class VocabularyStore {
    * work: they return in the next session with their due times untouched.
    */
   private carryoverCards(today: string): {
+    sessionId: number | null;
     cards: StudyCardSnapshot[];
     introductionDates: Map<number, string>;
   } {
@@ -2640,22 +2742,16 @@ export class VocabularyStore {
       ),
     );
     if (session === null || session.status !== StudySessionStatus.EXITED) {
-      return { cards: [], introductionDates: new Map() };
+      return { sessionId: null, cards: [], introductionDates: new Map() };
     }
     const rows = all(
       this.sql.exec<CardRow & { position: number }>(
         `SELECT q.position, c.*
          FROM study_queue q JOIN vocabulary_cards c ON c.id = q.card_id
          WHERE q.session_id = ?
-           AND q.status = 'skipped'
-           AND q.retry_of_queue_item_id IS NULL
+           AND ${EXIT_CARRYOVER}
+           AND (c.state != 'new' OR c.introduced_local_date IS NOT NULL)
            AND (c.buried_until_local_date IS NULL OR c.buried_until_local_date < ?)
-           AND NOT EXISTS (
-             SELECT 1 FROM study_queue completed
-             WHERE completed.session_id = q.session_id
-               AND completed.card_id = q.card_id
-               AND completed.status = 'completed'
-           )
            AND q.id = (
              SELECT MAX(latest.id) FROM study_queue latest
              WHERE latest.session_id = q.session_id
@@ -2674,7 +2770,7 @@ export class VocabularyStore {
         introductionDates.set(row.id, row.introduced_local_date);
       }
     }
-    return { cards: rows.map(cardSnapshot), introductionDates };
+    return { sessionId: session.id, cards: rows.map(cardSnapshot), introductionDates };
   }
 
   private enqueueCards(
@@ -2740,11 +2836,11 @@ export class VocabularyStore {
     );
 
     let replacement: StudyCardSnapshot | null = null;
-    let replacementWasIntroduced = false;
+    let replacementIntroduction: string | null = null;
     if (prompt !== null && prompt.status === StudyPromptStatus.PREPARED && !resuming) {
       const retired = activeRows.find((row) => row.queue_id === prompt!.queue_item_id);
       replacement = retired === undefined ? null : cardSnapshot(retired);
-      replacementWasIntroduced = retired !== undefined && retired.introduced_local_date !== null;
+      replacementIntroduction = retired?.introduced_local_date ?? null;
       all(
         this.sql.exec(
           "UPDATE study_prompts SET status = 'cancelled' WHERE queue_item_id = ?",
@@ -2811,7 +2907,7 @@ export class VocabularyStore {
       if (card.state === CardScheduleState.NEW) {
         const reverseDepth = card.direction === CardDirection.REVERSE
           ? (reverseIntroductions.get(card.entryId)?.count ?? 0) -
-            (card.id === replacement?.id && replacementWasIntroduced ? 1 : 0)
+            (card.id === replacement?.id && replacementIntroduction !== null ? 1 : 0)
           : 0;
         newItems.push([[reverseDepth, card.createdAt.getTime(), card.id], placement]);
       } else {
@@ -2886,7 +2982,9 @@ export class VocabularyStore {
         );
         return;
       }
-      const introduced = placement.card.state === CardScheduleState.NEW ? today : null;
+      const introduced = placement.card.state !== CardScheduleState.NEW
+        ? null
+        : placement.card.id === replacement?.id ? replacementIntroduction ?? today : today;
       all(
         this.sql.exec(
           `INSERT INTO study_queue (session_id, card_id, position, status, introduced_local_date)
@@ -2984,7 +3082,7 @@ export class VocabularyStore {
            scheduler_kind, scheduler_version, parameters_version, parameter_fingerprint,
            desired_retention, is_same_session_retry, retry_of_attempt_id, created_at
          ) VALUES (
-           ?, ?, ?, ?, ?, 'review', ?, ?, ?, ?, ?,
+           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
            ?, ?, ?, ?, ?, ?, ?, ?,
            ?, ?, ?, ?, ?, ?, ?, ?,
            ?, ?, ?, ?, ?, ?, ?, ?
@@ -2994,6 +3092,7 @@ export class VocabularyStore {
         row.queue_id,
         row.prompt_id,
         row.draft_id,
+        row.session_mode,
         rating,
         row.submitted_answer,
         row.evaluator_grade,

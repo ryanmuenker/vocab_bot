@@ -733,6 +733,25 @@ describe("TelegramAdapter", () => {
     await expect(adapter.sendText("again")).rejects.toThrow(/rejected/u);
   });
 
+  it("aborts a stalled text request instead of occupying the inbox indefinitely", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) =>
+        new Response(new ReadableStream({
+          start(controller) {
+            init.signal!.addEventListener("abort", () => controller.error(init.signal!.reason), { once: true });
+          },
+        }))
+      ));
+      const adapter = new TelegramAdapter({ botToken: "token", chatId: "123" });
+      const failure = expect(adapter.sendText("question")).rejects.toMatchObject({ name: "AbortError" });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await failure;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects a successful Telegram response without a message id", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
       response({ ok: true, result: {} }),

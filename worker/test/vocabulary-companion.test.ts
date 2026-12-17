@@ -128,6 +128,7 @@ function library(count: number): SnapshotV2 {
 }
 
 interface Transport {
+  readonly keyboards: { messageId: number; buttons: { text: string; callback_data: string }[] }[];
   readonly sent: string[];
   readonly textAttempts: string[];
   readonly photos: { readonly photo: string; readonly caption: string }[];
@@ -187,6 +188,7 @@ function transport(): Transport {
     resolvePhotoStarted = resolve;
   });
   const state: Transport = {
+    keyboards: [],
     sent,
     textAttempts,
     photos,
@@ -324,6 +326,7 @@ function transport(): Transport {
         text?: string;
         photo?: string;
         caption?: string;
+        reply_markup?: { inline_keyboard: { text: string; callback_data: string }[][] };
       };
       if (url.endsWith("/sendPhoto")) {
         photoCalls += 1;
@@ -374,6 +377,9 @@ function transport(): Transport {
       }
       sent.push(body.text!);
       messageId += 1;
+      if (body.reply_markup) {
+        state.keyboards.push({ messageId, buttons: body.reply_markup.inline_keyboard.flat() });
+      }
       return jsonResponse({ ok: true, result: { message_id: messageId } });
     }),
   );
@@ -392,6 +398,7 @@ function companion(name: string) {
 
 // Review queues are shuffled; an identity shuffle keeps prompt order assertable.
 beforeEach(() => {
+  vi.setSystemTime(Date.now() + 3_600_000);
   vi.spyOn(Math, "random").mockReturnValue(0.999999);
 });
 
@@ -565,11 +572,11 @@ describe("VocabularyCompanion capture", () => {
 
     await stub.enqueueTelegramUpdate(message(2, "Another street"));
     await runInDurableObject(stub, (_instance, state) => {
-      Array.from(state.storage.sql.exec(
+      state.storage.sql.exec(
         `UPDATE inbox_events
          SET payload = '{', photo_entry_id = 1
          WHERE dedupe_key = 'telegram:2'`,
-      ));
+      );
     });
     expect(await runDurableObjectAlarm(stub)).toBe(true);
 
@@ -852,7 +859,7 @@ describe("VocabularyCompanion optional photo delivery", () => {
 
     const rated = io.sent.findIndex((text) => text.includes("Rated: Good"));
     expect(rated).toBeGreaterThan(-1);
-    expect(io.sent.slice(rated).some((text) => /^Choose effort:/u.test(text))).toBe(false);
+    expect(io.sent.some((text) => /^Choose effort:/u.test(text))).toBe(false);
 
     expect(io.sent.some((text) => text.includes("was not delivered"))).toBe(false);
     expect(io.sent.filter((text) => text.includes("Grade: Correct"))).toHaveLength(1);
@@ -897,7 +904,8 @@ describe("VocabularyCompanion optional photo delivery", () => {
       expect(io.sequence).toEqual(photoMode === "success" ? ["text", "photo"] : ["text", "photo", "photo"]);
       expect(await promptStatus()).toBe("prepared");
       const resumeAt = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
-      expect(resumeAt).toBeGreaterThanOrEqual(photoReleasedAt + 1_500);
+      expect(resumeAt).toBeGreaterThanOrEqual(photoReleasedAt);
+      expect(resumeAt).toBeLessThan(photoReleasedAt + 1_000);
 
       // Restart and a failed next-question send must not replay the reveal or image.
       const photoCalls = io.photoCalls();
@@ -948,6 +956,34 @@ describe("VocabularyCompanion optional photo delivery", () => {
         "SELECT telegram_file_id FROM vocabulary_entry_images",
       ).one().telegram_file_id
     )).toBe("photo-file");
+  });
+
+  it("does not show the image of another sense after a reverse answer", async () => {
+    const io = transport();
+    const stub = companion("reverse-other-sense");
+    const initial = library(5);
+    await stub.importSnapshot({
+      ...initial,
+      senses: [...initial.senses, {
+        ...initial.senses[0]!, id: 6, definition: "An object beside a paved street.",
+        exampleSentence: "The object stood beside the street.",
+      }],
+    });
+    await stub.enqueueTelegramUpdate(message(1, "/test reverse"));
+    await drain(stub);
+    expect(io.sent[0]).toContain("definition 1");
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(`INSERT INTO vocabulary_entry_images
+        (entry_id, sense_id, category, query, description, origin, created_at, updated_at)
+        VALUES (1, 6, 'object', 'street object', 'An object beside a paved street.', 'capture',
+                '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z')`);
+    });
+    await stub.enqueueTelegramUpdate(message(2, "word-1"));
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("Grade: Correct");
+    expect(io.sent.at(-1)).toContain("Choose effort:");
+    expect(io.wikimediaCalls()).toBe(0);
+    expect(io.photoCalls()).toBe(0);
   });
 
   it("backfills a persisted candidate without sending Telegram messages", async () => {
@@ -1494,7 +1530,124 @@ describe("VocabularyCompanion automatic review pause", () => {
   });
 });
 
+describe("Telegram study buttons", () => {
+  it("binds hints, reveal and effort to a delivered message across restarts and repeated taps", async () => {
+    const io = transport();
+    const stub = companion("buttons");
+    await stub.importSnapshot(library(3));
+    const tap = (update: number, keyboard: number, index: number, delta = 0) => {
+      const { buttons, messageId } = io.keyboards[keyboard]!;
+      return stub.enqueueTelegramCallback({
+        ...message(update, buttons[index]!.callback_data), messageId: messageId + delta,
+      });
+    };
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    const scheduled = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    expect(scheduled).toBeLessThan(Date.now() + 500);
+    await drain(stub);
+    expect(io.keyboards[0]?.buttons.map(b => b.text)).toEqual(["Hint", "Show answer"]);
+    expect(await tap(2, 0, 0, 1)).toBe("stale");
+    expect(await tap(3, 0, 0)).toBe("enqueued");
+    await drain(stub);
+    expect(io.sent.at(-1)).toBe("Hint: Example 1.");
+    expect(await tap(4, 0, 1)).toBe("enqueued");
+    expect(await tap(4, 0, 1)).toBe("duplicate");
+    expect(await tap(5, 0, 1)).toBe("stale");
+    await drain(stub);
+    expect(io.modelCalls()).toBe(0);
+    expect(io.sent.at(-1)).toContain("Rated: Again");
+    expect(io.sent.at(-1)).toContain("What does 'word-2' mean?");
+    expect(await tap(6, 0, 1)).toBe("stale");
+    await stub.enqueueTelegramUpdate(message(7, "definition two"));
+    await drain(stub);
+    expect(io.keyboards[2]?.buttons.map(b => b.text)).toEqual(["Hard", "Good", "Easy"]);
+    await evictDurableObject(stub);
+    expect(await tap(8, 2, 1)).toBe("enqueued");
+    expect(await tap(9, 2, 2)).toBe("stale");
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("Rated: Good");
+    expect(await tap(10, 2, 2)).toBe("stale");
+    io.evaluation = { grade: "partial", feedback: "Almost." };
+    await stub.enqueueTelegramUpdate(message(11, "part"));
+    await drain(stub);
+    expect(io.keyboards[4]?.buttons.map(b => b.text)).toEqual(["Again", "Hard"]);
+    await stub.enqueueTelegramUpdate(message(12, "/pause"));
+    expect(await tap(13, 4, 0)).toBe("stale");
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(14, "/unpause"));
+    await drain(stub);
+    expect(await tap(15, 4, 0)).toBe("stale");
+    expect(await tap(16, 5, 1)).toBe("enqueued");
+    await drain(stub);
+    expect((await stub.exportSnapshot())?.reviewAttempts.map(a => a.rating)).toEqual(["again", "good", "hard"]);
+  });
+
+  it("does not apply a second answer as a rating before feedback arrives", async () => {
+    const io = transport();
+    const stub = companion("racing-answers");
+    await stub.importSnapshot(library(2));
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(2, "definition one"));
+    await stub.enqueueTelegramUpdate(message(3, "easy"));
+    await drain(stub);
+    const snapshot = (await stub.exportSnapshot())!;
+    expect(snapshot.answerDrafts.map(d => d.submittedAnswer)).toEqual(["definition one"]);
+    expect(snapshot.reviewAttempts).toEqual([]);
+    expect(io.modelCalls()).toBe(1);
+    await stub.enqueueTelegramUpdate(message(4, "good"));
+    await drain(stub);
+    expect((await stub.exportSnapshot())?.reviewAttempts.map(a => a.rating)).toEqual(["good"]);
+  });
+});
+
 describe("VocabularyCompanion delivery gating", () => {
+  it("retries receipt persistence after eviction without sending the question twice", async () => {
+    const io = transport();
+    const stub = companion("receipt-retry");
+    await stub.importSnapshot(library(2));
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(`CREATE TRIGGER reject_receipt BEFORE INSERT ON prompt_delivery_attempts
+        WHEN NEW.status = 'delivered' BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END`);
+    });
+    await runDurableObjectAlarm(stub);
+    expect(await stub.summary()).toMatchObject({ pendingInbox: 1 });
+    expect(io.sent).toHaveLength(1);
+    await evictDurableObject(stub);
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec("DROP TRIGGER reject_receipt");
+    });
+    await drain(stub);
+    expect(io.sent).toHaveLength(1);
+    const snapshot = (await stub.exportSnapshot())!;
+    expect(snapshot.studyPrompts[0]?.status).toBe("delivered");
+    expect(snapshot.deliveryAttempts.at(-1)).toMatchObject({ status: "delivered", outboundDeliveryId: "1001" });
+  });
+
+  it("honors Telegram retry_after and stops on a permanent rejection", async () => {
+    const stub = companion("retry-after");
+    await stub.importSnapshot(library(1));
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(async () => jsonResponse({ ok: false, parameters: { retry_after: 40 } }, 429))
+      .mockImplementationOnce(async () => jsonResponse({ ok: false }, 403));
+    vi.stubGlobal("fetch", fetchMock);
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    const start = Date.now();
+    await runDurableObjectAlarm(stub);
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm()))
+      .toBeGreaterThanOrEqual(start + 40_000);
+    await runDurableObjectAlarm(stub);
+    expect(await stub.summary()).toMatchObject({ pendingInbox: 0, failedInbox: 1 });
+    expect((await stub.exportSnapshot())?.studyPrompts[0]?.status).toBe("prepared");
+    expect(await stub.enqueueDailyReview({ dedupeKey: "retry-rejected", nowUtc: "2026-07-23T05:00:00Z" }))
+      .toBe("enqueued");
+    transport();
+    await drain(stub);
+    expect((await stub.exportSnapshot())?.studyPrompts[0]?.status).toBe("delivered");
+  });
+
   it("never makes a prompt answerable when its send fails, and echoes the next message", async () => {
     const io = transport();
     io.telegramFails = true;
@@ -1963,7 +2116,7 @@ describe("VocabularyCompanion review ticker", () => {
 });
 
 describe("VocabularyCompanion concurrency", () => {
-  it("grades the first of two racing answers and treats the second as a rating", async () => {
+  it("explains that a racing second answer was not graded or saved", async () => {
     const io = transport();
     const stub = companion("racing");
     await stub.importSnapshot(library(2));
@@ -1977,7 +2130,8 @@ describe("VocabularyCompanion concurrency", () => {
 
     expect(io.modelCalls()).toBe(1);
     expect(io.sent[1]).toContain("Choose effort:");
-    expect(io.sent[2]).toBe("Send one of the listed effort ratings.");
+    expect(io.sent[2]).toContain("wasn't graded or saved");
+    expect((await stub.exportSnapshot())?.reviewAttempts).toEqual([]);
   });
 
   it("does not shorten a delivery retry when a duplicate update arrives", async () => {
