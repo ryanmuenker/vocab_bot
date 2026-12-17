@@ -135,6 +135,9 @@ describe("admin delete-entries surface", () => {
       { displayTexts: [45] },
       { displayTexts: Array.from({ length: 101 }, () => "word") },
       { displayTexts: ["Abscond"], extra: true },
+      { id: 46, displayText: "Harbour" },
+      { id: 46, displayText: "Harbour", dateAdded: 1 },
+      { id: 46, displayText: "Harbour", dateAdded: "invalid" },
     ]) {
       expect((await deleteEntries(body)).status).toBe(400);
     }
@@ -150,9 +153,11 @@ describe("admin delete-entries surface", () => {
         return { ...entry, displayText: word, normalizedText: word };
       }),
     });
-    expect((await deleteEntries({ id: 46, displayText: "don't" })).status).toBe(409);
+    const { id, displayText, dateAdded } = (await stub.inspectorData()).entries[1]!;
+    expect((await deleteEntries({ id, displayText: "don't", dateAdded })).status).toBe(409);
+    expect((await deleteEntries({ id, displayText, dateAdded: SNAPSHOT.entries[0]!.dateAdded })).status).toBe(409);
     expect((await stub.exportSnapshot())!.entries).toHaveLength(2);
-    expect((await deleteEntries({ id: 46, displayText: "don’t" })).status).toBe(200);
+    expect((await deleteEntries({ id, displayText, dateAdded })).status).toBe(200);
     expect((await stub.exportSnapshot())!.entries).toMatchObject([{ id: 45, displayText: "don't" }]);
     await deleteEntries({ displayTexts: ["don't"] });
   });

@@ -10,6 +10,7 @@ import type {
   VocabularySense,
 } from "./models";
 import { ReplayCorrectionKind } from "./replay";
+import { normalizeReverseAnswer } from "./routing";
 import type { ReplayResult } from "./replay";
 
 /** Directional tests always run a fixed five-card queue. */
@@ -84,7 +85,9 @@ export function formatHint(context: StudyCardContext): string {
   const pattern = new RegExp(target.join(String.raw`[^\p{L}\p{M}\p{N}]*`), "giu");
   const example = sense.exampleSentence.normalize("NFKC");
   const masked = example.replace(pattern, "____");
-  return masked === example ? fallback : `Hint: ${masked}`;
+  return masked === example || normalizeReverseAnswer(masked).includes(normalizeReverseAnswer(entry.displayText))
+    ? fallback
+    : `Hint: ${masked}`;
 }
 
 export function formatCapture(result: CaptureResultInput): string {

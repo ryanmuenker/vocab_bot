@@ -106,8 +106,9 @@ async function deleteEntry(entry,button,message){
   var token=sessionStorage.getItem(TOKEN_KEY);if(!token){setGate(true);return}
   button.disabled=true;button.textContent="Deleting…";message.textContent="";
   try{
-    var response=await fetch("/admin/delete-entries",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({id:entry.id,displayText:entry.displayText})});
+    var response=await fetch("/admin/delete-entries",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({id:entry.id,displayText:entry.displayText,dateAdded:entry.dateAdded})});
     if(response.status===401){sessionStorage.removeItem(TOKEN_KEY);gateError.textContent="Invalid token";setGate(true);return}
+    if(response.status===409){message.textContent="Entry changed or missing · refresh before deleting";button.textContent="Delete entry";return}
     var result=await response.json();
     if(!response.ok||!Array.isArray(result.deleted)||!result.deleted.some(function(value){return value.id===entry.id}))throw new Error("Deletion failed");
     selectedId=null;if(await loadData())statusMessage.textContent='Deleted "'+entry.displayText+'".';

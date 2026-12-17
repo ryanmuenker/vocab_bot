@@ -74,6 +74,24 @@ export class TelegramSendError extends Error {
   }
 }
 
+async function telegramResult(response: Response) {
+  const payload = await response.json<{
+    ok?: boolean;
+    error_code?: number;
+    parameters?: { retry_after?: number };
+    result?: { message_id?: number; photo?: unknown };
+  }>().catch((error: unknown) => {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  });
+  if (!response.ok || payload?.ok !== true) {
+    const status = response.ok ? payload?.error_code ?? response.status : response.status;
+    const delay = payload?.parameters?.retry_after;
+    throw new TelegramSendError(status, delay && Number.isSafeInteger(delay) && delay > 0 ? delay : 0);
+  }
+  return payload.result;
+}
+
 export interface TelegramButton {
   readonly text: string;
   readonly callback_data: string;
@@ -108,21 +126,7 @@ export class TelegramAdapter {
           signal: controller.signal,
         },
       );
-      const payload = await response.json<{
-        ok?: boolean;
-        error_code?: number;
-        parameters?: { retry_after?: number };
-        result?: { message_id?: number };
-      }>().catch((error: unknown) => {
-        if (error instanceof SyntaxError) return null;
-        throw error;
-      });
-      if (!response.ok || payload?.ok !== true) {
-        const status = response.ok ? payload?.error_code ?? response.status : response.status;
-        const delay = payload?.parameters?.retry_after;
-        throw new TelegramSendError(status, delay && Number.isSafeInteger(delay) && delay > 0 ? delay : 0);
-      }
-      const messageId = payload.result?.message_id;
+      const messageId = (await telegramResult(response))?.message_id;
       if (messageId === undefined || !Number.isSafeInteger(messageId) || messageId <= 0) {
         throw new Error("Telegram response missing message id");
       }
@@ -150,20 +154,12 @@ export class TelegramAdapter {
           signal: controller.signal,
         },
       );
-      if (!response.ok) throw new Error("Telegram photo send failed");
-      const payload = (await response.json()) as {
-        readonly ok?: unknown;
-        readonly result?: {
-          readonly message_id?: unknown;
-          readonly photo?: unknown;
-        };
-      };
-      if (payload.ok !== true) throw new Error("Telegram photo send rejected");
-      const messageId = payload.result?.message_id;
+      const result = await telegramResult(response);
+      const messageId = result?.message_id;
       if (!Number.isSafeInteger(messageId)) {
         throw new Error("Telegram photo response missing message id");
       }
-      const photos = payload.result?.photo;
+      const photos = result?.photo;
       if (!Array.isArray(photos) || photos.length === 0) {
         throw new Error("Telegram response missing photo receipt");
       }

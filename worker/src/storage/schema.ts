@@ -346,6 +346,8 @@ CREATE TABLE IF NOT EXISTS inbox_events (
   response_text TEXT,
   visual_intent TEXT,
   photo_entry_id INTEGER REFERENCES vocabulary_entries(id),
+  photo_sense_id INTEGER,
+  study_phase TEXT CHECK (study_phase IN ('question', 'evaluation')),
   next_chunk_index INTEGER NOT NULL DEFAULT 0 CHECK (next_chunk_index >= 0),
   attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count BETWEEN 0 AND 10),
   created_at TEXT NOT NULL,
@@ -508,6 +510,27 @@ export function migrateInboxVisualIntent(sql: SqlStorage): void {
     INBOX_VISUAL_INTENT_MIGRATION,
     new Date().toISOString().replace(/\.000Z$/u, "Z"),
   ));
+}
+
+export function migrateInboxDelivery(sql: SqlStorage): void {
+  const columns = sql.exec<{ name: string }>("PRAGMA table_info(inbox_events)").toArray();
+  if (!columns.some(column => column.name === "photo_sense_id")) {
+    sql.exec("ALTER TABLE inbox_events ADD COLUMN photo_sense_id INTEGER");
+    sql.exec(`UPDATE inbox_events SET photo_sense_id = (
+      SELECT sense_id FROM vocabulary_entry_images WHERE entry_id = inbox_events.photo_entry_id
+    ) WHERE status = 'ready' AND photo_entry_id IS NOT NULL`);
+  }
+  if (!columns.some(column => column.name === "study_phase")) {
+    sql.exec("ALTER TABLE inbox_events ADD COLUMN study_phase TEXT CHECK (study_phase IN ('question', 'evaluation'))");
+    sql.exec(`UPDATE inbox_events SET study_phase = 'question'
+      WHERE status = 'ready' AND prepared_target_id IN (
+        SELECT id FROM study_prompts WHERE status IN ('prepared', 'delivered')
+      )`);
+    sql.exec(`UPDATE inbox_events SET study_phase = 'evaluation'
+      WHERE status = 'ready' AND prepared_target_id IN (
+        SELECT id FROM study_prompts WHERE status = 'answered'
+      ) AND (response_text LIKE 'Grade: %' OR response_text LIKE 'Your previous evaluation was not delivered,%')`);
+  }
 }
 
 const INBOX_PHOTO_ENTRY_MIGRATION = "inbox_photo_entry_v1";

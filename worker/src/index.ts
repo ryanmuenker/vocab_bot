@@ -1,7 +1,6 @@
 import { parseStudyCommand, slashCommandName } from "./domain/routing";
 import { EntryTextStatus } from "./domain/models";
 import { normalizeEntryText } from "./domain/normalization";
-import { sha256Snapshot } from "./domain/snapshot";
 import { MAX_IMPORT_BYTES } from "./domain/snapshot-stream";
 import { TelegramAdapter } from "./integrations/telegram";
 import { INSPECTOR_HTML } from "./inspector-page";
@@ -164,9 +163,9 @@ async function admin(request: Request, env: AdminEnv, pathname: string): Promise
       return json(result);
     }
     if (request.method === "GET" && pathname === "/admin/export") {
-      const snapshot = await owner(env).exportSnapshot();
-      if (snapshot === null) return json({ error: "inbox work is unfinished" }, 409);
-      return json({ sha256: await sha256Snapshot(snapshot), snapshot });
+      const body = await owner(env).exportSnapshotEnvelope();
+      if (body === null) return json({ error: "inbox work is unfinished" }, 409);
+      return new Response(body, { headers: JSON_HEADERS });
     }
     if (request.method === "GET" && pathname === "/admin/summary") {
       return json(await owner(env).summary());
@@ -264,12 +263,14 @@ async function admin(request: Request, env: AdminEnv, pathname: string): Promise
     }
     if (request.method === "POST" && pathname === "/admin/delete-entries") {
       const body = object(await readJson(request));
-      if (body !== null && exactKeys(body, ["id", "displayText"])) {
+      if (body !== null && exactKeys(body, ["id", "displayText", "dateAdded"])) {
         if (!Number.isSafeInteger(body.id) || (body.id as number) <= 0 ||
-            typeof body.displayText !== "string" || !body.displayText.trim()) {
+            typeof body.displayText !== "string" || !body.displayText.trim() ||
+            typeof body.dateAdded !== "string" || !/^\d{4}-\d{2}-\d{2}T.*Z$/u.test(body.dateAdded) ||
+            Number.isNaN(Date.parse(body.dateAdded))) {
           return json({ error: "invalid request" }, 400);
         }
-        const result = await owner(env).deleteEntryById(body.id as number, body.displayText);
+        const result = await owner(env).deleteEntryById(body.id as number, body.displayText, body.dateAdded);
         return result.deleted.length === 0 ? json({ error: "entry changed or missing" }, 409) : json(result);
       }
       if (

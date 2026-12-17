@@ -236,6 +236,10 @@ describe("study prompt formatting", () => {
     });
     expect(formatHint(reverse("Pro-forma or PRO FORMA?"))).toBe("Hint: ____ or ____?");
     expect(formatHint(reverse("An unrelated example."))).toBe("Hint: adjective.");
+    expect(formatHint({
+      ...reverse("The sign reads Straße (STRASSE in capitals)."),
+      entry: { ...MULTI_WORD, displayText: "Straße" },
+    })).toBe("Hint: adjective.");
   });
 
   it("formats current, total, backlog, and tail retry exactly", () => {

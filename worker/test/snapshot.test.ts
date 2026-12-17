@@ -498,6 +498,22 @@ describe("SnapshotV3 and JCS", () => {
     }
   });
 
+  it("streams a single point-in-time snapshot even if storage changes before consumption", async () => {
+    const snapshot = {
+      ...SNAPSHOT,
+      senses: SNAPSHOT.senses.map((sense) => ({
+        ...sense, exampleSentence: `${sense.id}’s ${"x".repeat(65_536)}`,
+      })),
+    };
+    await runInDurableObject(stub(), async (instance, state) => {
+      writeSnapshot(state.storage, snapshot);
+      const body = await instance.exportSnapshotEnvelope();
+      state.storage.sql.exec("UPDATE vocabulary_senses SET example_sentence = 'changed'");
+      const envelope = await readSnapshotEnvelope(body!);
+      expect(envelope).toEqual({ snapshot, sha256: await sha256Snapshot(snapshot) });
+    });
+  });
+
   it("rolls back failed card normalization and returns the normalized digest on retry", async () => {
     const target = stub();
     const card = { ...SNAPSHOT.cards[1], id: 22, senseId: 12, introducedLocalDate: "2026-07-22" };

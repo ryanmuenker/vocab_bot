@@ -85,6 +85,7 @@ describe("Worker HTTP and cron surface", () => {
       headers: { Authorization: "Bearer test-admin-token" },
     }));
     expect(blockedExport.status).toBe(409);
+    expect(await blockedExport.json()).toEqual({ error: "inbox work is unfinished" });
   });
 
   it("rejects oversized or malformed webhook JSON generically", async () => {
@@ -122,7 +123,7 @@ describe("Worker HTTP and cron surface", () => {
     expect(oversized.status).toBe(413);
   });
 
-  it("restores a multi-megabyte authenticated backup once and rejects a conflicting retry", async () => {
+  it("round-trips a multi-megabyte authenticated backup and rejects a conflicting retry", async () => {
     const chat = `restore-${crypto.randomUUID()}`;
     const target = new Proxy(env, {
       get(target, key, receiver) {
@@ -138,7 +139,7 @@ describe("Worker HTTP and cron surface", () => {
       }],
       senses: Array.from({ length: 512 }, (_, i) => ({
         id: i + 1, entryId: 1, dateAdded, definition: `meaning ${i}`,
-        exampleSentence: `quotes: \"]},[{\\\" and café ${"x".repeat(4096)}`,
+        exampleSentence: `quotes: \"]},[{\\\" and café’s ${i} ${"x".repeat(4096)}`,
         sourceContext: null, partOfSpeech: "noun",
       })),
       cards: [], studySessions: [], studyQueue: [], studyPrompts: [], reviewAttempts: [],
@@ -162,6 +163,14 @@ describe("Worker HTTP and cron surface", () => {
     expect(await restored.json()).toMatchObject({ sha256, entries: 1, senses: 512 });
     expect((await post(original)).status).toBe(409);
     expect(await env.VOCABULARY.getByName(chat).summary()).toMatchObject({ sha256, senses: 512 });
+    const url = "https://example.test/admin/export";
+    expect((await worker.fetch(new Request(url), target)).status).toBe(401);
+    const exported = await worker.fetch(new Request(url, {
+      headers: { Authorization: "Bearer test-admin-token" },
+    }), target);
+    expect(exported.status).toBe(200);
+    expect(exported.headers.get("Content-Type")).toBe("application/json; charset=utf-8");
+    expect(await exported.json()).toEqual({ snapshot, sha256 });
   });
 
   it("rejects an admin import whose digest does not match its snapshot", async () => {

@@ -65,6 +65,10 @@ safety property is the same as the Hermes path:
 3. a failed send records a `failed` attempt and leaves the prompt `prepared`, so
    it stays retryable and can never consume the next message you type.
 
+If Telegram accepts the last chunk but saving the receipt fails, the Worker
+retries the receipt without resending the question. Telegram rate limits on
+either text or photos delay further sends; a throttled photo is skipped.
+
 Newly saved entries may receive one separate image after the complete definition
 text. Images are only for noun senses naming identifiable physical, tangible
 referents: objects, plants, animals, buildings, materials, and physical places.
@@ -278,8 +282,9 @@ The deletion transaction removes the complete aggregate, including cards,
 prompts, attempts, and queued work, then advances any unaffected active
 session. The inspector exposes the same operation under the selected entry's
 **Maintenance** section with a permanent-action confirmation. It submits the
-selected `id` and exact `displayText`, so even legacy apostrophe twins can be
-deleted individually. Refresh the inspector if the selection has changed (409).
+selected `id`, exact `displayText`, and original `dateAdded` so legacy apostrophe
+twins can be deleted individually and a stale tab cannot delete a replacement
+entry. Refresh the inspector if the selection has changed (409).
 
 ## Migrating an existing library
 

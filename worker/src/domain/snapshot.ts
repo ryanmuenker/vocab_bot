@@ -771,10 +771,7 @@ export function canonicalizeJcs(value: unknown): string {
   }).join(",")}}`;
 }
 
-export async function sha256Snapshot(snapshot: SnapshotImport): Promise<string> {
-  const workerCrypto = crypto as Crypto & { DigestStream: typeof DigestStream };
-  const stream = new workerCrypto.DigestStream("SHA-256");
-  const writer = stream.getWriter();
+function* snapshotBytes(snapshot: SnapshotImport): Generator<Uint8Array> {
   const encoder = new TextEncoder();
   let batch = "{";
   const entries = Object.entries(snapshot).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
@@ -790,16 +787,55 @@ export async function sha256Snapshot(snapshot: SnapshotImport): Promise<string> 
       if (i > 0) batch += ",";
       batch += canonicalizeJcs(value[i]);
       if (batch.length >= 64 * 1024) {
-        await writer.write(encoder.encode(batch));
+        yield encoder.encode(batch);
         batch = "";
       }
     }
     batch += "]";
   }
-  await writer.write(encoder.encode(batch + "}"));
-  await writer.close();
-  const digest = await stream.digest;
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  yield encoder.encode(batch + "}");
+}
+
+function snapshotDigest() {
+  const workerCrypto = crypto as Crypto & { DigestStream: typeof DigestStream };
+  const stream = new workerCrypto.DigestStream("SHA-256");
+  const writer = stream.getWriter();
+  return {
+    write: (chunk: Uint8Array) => writer.write(chunk),
+    async finish() {
+      await writer.close();
+      const digest = new Uint8Array(await stream.digest);
+      return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    },
+  };
+}
+
+export async function sha256Snapshot(snapshot: SnapshotImport): Promise<string> {
+  const digest = snapshotDigest();
+  for (const chunk of snapshotBytes(snapshot)) await digest.write(chunk);
+  return digest.finish();
+}
+
+export function streamSnapshotEnvelope(snapshot: SnapshotV3): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  const chunks = snapshotBytes(snapshot);
+  const digest = snapshotDigest();
+  return new ReadableStream({
+    type: "bytes",
+    start(controller) {
+      controller.enqueue(encoder.encode('{"snapshot":'));
+    },
+    async pull(controller) {
+      const chunk = chunks.next();
+      if (chunk.done) {
+        controller.enqueue(encoder.encode(`,"sha256":"${await digest.finish()}"}`));
+        controller.close();
+        return;
+      }
+      await digest.write(chunk.value);
+      controller.enqueue(chunk.value);
+    },
+  });
 }
 
 /**

@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -15,6 +15,7 @@ import {
   StudyStartStatus,
 } from "../src/domain/models";
 import type { Evaluation, FinalizeResult, SenseCard, StudyPromptSnapshot } from "../src/domain/models";
+import { readInspectorData } from "../src/domain/inspector";
 import {
   initializeSchema,
   migrateEntryApostrophes,
@@ -274,8 +275,9 @@ describe("VocabularyStore capture", () => {
     });
   });
 
-  it("runs legacy reverse pruning once without deleting a queued extra", async () => {
-    await runInDurableObject(stub(), (_instance, state) => {
+  it.each([false, true])("repairs introductions before pruning on restart, preserving queued extras (v1 recorded: %s)", async (recorded) => {
+    const target = stub();
+    const retained = await runInDurableObject(target, (_instance, state) => {
       const store = new VocabularyStore(state.storage, "UTC");
       const result = store.captureEntry(
         "bank",
@@ -336,20 +338,22 @@ describe("VocabularyStore capture", () => {
         ),
       );
 
-      expect(store.runReverseCardCapMaintenance()).toBe(2);
-      expect(store.runReverseCardCapMaintenance()).toBe(0);
-
-      expect(
-        rows<{ sense_id: number }>(
-          state.storage,
-          `SELECT sense_id FROM vocabulary_cards
-           WHERE entry_id = ? AND direction = 'reverse'
-           ORDER BY sense_id`,
-          result.entry!.id,
-        ).map(({ sense_id }) => sense_id),
-      ).toEqual([senses[0]!.id, senses[3]!.id, senses[4]!.id]);
-      expect(result.entry!.senses).toHaveLength(5);
+      rows(state.storage, `UPDATE vocabulary_cards SET introduced_local_date = '2026-07-20'
+        WHERE direction = 'reverse'`);
+      if (recorded) {
+        rows(state.storage, `INSERT INTO maintenance_migrations (name, applied_at) VALUES
+          ('reverse-card-cap-v1', '2026-07-20T03:00:00Z'),
+          ('stranded-introductions-v1', '2026-07-20T03:00:00Z')`);
+      }
+      return [senses[0]!.id, senses[3]!.id, senses[4]!.id];
     });
+
+    await evictDurableObject(target);
+    const exported = (await target.exportSnapshot())!;
+    expect(exported.senses).toHaveLength(5);
+    expect(exported.cards.filter((card) => card.direction === "reverse")
+      .map((card) => [card.senseId, card.introducedLocalDate]))
+      .toEqual([[retained[0], null], [retained[1], null], [retained[2], "2026-07-20"]]);
   });
 
   it("leaves no cards behind when the capture aggregate is rejected", async () => {
@@ -439,17 +443,17 @@ describe("VocabularyStore deletion", () => {
   it("deletes only the confirmed literal id and display text, including a legacy curly twin", async () => {
     await runInDurableObject(stub(), (_instance, state) => {
       const store = new VocabularyStore(state.storage);
-      store.captureEntry("Don't", [CARD]);
-      store.captureEntry("other", [CARD]);
+      const first = store.captureEntry("Don't", [CARD]).entry!;
+      const second = store.captureEntry("other", [CARD]).entry!;
       rows(state.storage, "UPDATE vocabulary_entries SET display_text = 'Don’t', normalized_text = 'don’t' WHERE id = 2");
       rows(state.storage, `INSERT INTO inbox_events
         (dedupe_key, kind, status, photo_entry_id, created_at, updated_at)
         VALUES ('one', 'telegram', 'ready', 1, '2026-07-20', '2026-07-20'),
                ('two', 'telegram', 'ready', 2, '2026-07-20', '2026-07-20')`);
 
-      expect(store.deleteEntryById(2, "Don't")).toEqual({ deleted: [], notFound: ["Don't"] });
-      expect(store.deleteEntryById(1, "Don’t").deleted).toEqual([]);
-      expect(store.deleteEntryById(2, "Don’t")).toEqual({
+      expect(store.deleteEntryById(2, "Don't", second.dateAdded)).toEqual({ deleted: [], notFound: ["Don't"] });
+      expect(store.deleteEntryById(1, "Don’t", first.dateAdded).deleted).toEqual([]);
+      expect(store.deleteEntryById(2, "Don’t", second.dateAdded)).toEqual({
         deleted: [{ id: 2, displayText: "Don’t", normalizedText: "don’t" }],
         notFound: [],
       });
@@ -458,8 +462,20 @@ describe("VocabularyStore deletion", () => {
       expect(rows(state.storage, "SELECT photo_entry_id FROM inbox_events ORDER BY id"))
         .toEqual([{ photo_entry_id: 1 }, { photo_entry_id: null }]);
       store.captureEntry("replacement", [CARD]);
-      expect(store.deleteEntryById(2, "Don’t").deleted).toEqual([]);
+      expect(store.deleteEntryById(2, "Don’t", second.dateAdded).deleted).toEqual([]);
       expect(store.getEntryById(2)?.displayText).toBe("replacement");
+    });
+  });
+
+  it("rejects a stale selection when the same spelling is recaptured with the same id", async () => {
+    await runInDurableObject(stub(), (_instance, state) => {
+      const store = new VocabularyStore(state.storage);
+      const old = store.captureEntry("bank", [CARD], new Date("2026-07-20T00:00:00Z")).entry!;
+      store.deleteEntries([old.normalizedText]);
+      const current = store.captureEntry("bank", [SECOND_CARD], new Date("2026-07-20T00:00:00.001Z")).entry!;
+      expect(current.id).toBe(old.id);
+      expect(store.deleteEntryById(old.id, old.displayText, old.dateAdded).deleted).toEqual([]);
+      expect(store.getEntryById(current.id)).toEqual(current);
     });
   });
 
@@ -642,7 +658,7 @@ describe("VocabularyStore selection", () => {
         { introduced_local_date: "2026-07-20" },
       ]);
 
-      expect(store.repairUnqueuedIntroductions()).toBe(2);
+      store.runCardMaintenance();
       expect(
         rows<{ id: number; introduced_local_date: string | null }>(
           state.storage,
@@ -668,12 +684,14 @@ describe("VocabularyStore selection", () => {
       // Reconstruct a retired queue item with no remaining route into study.
       rows(state.storage, "UPDATE study_queue SET status = 'skipped' WHERE card_id = 5");
       const before = rows(state.storage, "SELECT * FROM study_queue ORDER BY id");
-      expect(store.runIntroductionMaintenance()).toBe(1);
+      store.runCardMaintenance();
       expect(rows(state.storage, "SELECT id FROM vocabulary_cards WHERE introduced_local_date IS NOT NULL ORDER BY id"))
         .toEqual([{ id: 1 }, { id: 3 }]);
       expect(rows(state.storage, "SELECT * FROM study_queue ORDER BY id")).toEqual(before);
       rows(state.storage, "UPDATE vocabulary_cards SET introduced_local_date = '2026-07-20' WHERE id = 5");
-      expect(store.runIntroductionMaintenance()).toBe(0);
+      store.runCardMaintenance();
+      expect(rows(state.storage, "SELECT introduced_local_date FROM vocabulary_cards WHERE id = 5"))
+        .toEqual([{ introduced_local_date: "2026-07-20" }]);
       store.normalizeImportedCards();
       expect(store.snapshot(now)?.sessionId).toBe(session.sessionId);
       expect(store.snapshot(new Date("2026-07-21T10:00:00Z"))!.queue
@@ -689,7 +707,9 @@ describe("VocabularyStore selection", () => {
       const now = new Date("2026-07-20T10:00:00Z");
       store.startReview(now);
       store.exitStudy(now);
-      expect(store.runIntroductionMaintenance()).toBe(0);
+      store.runCardMaintenance();
+      expect(rows(state.storage, "SELECT id FROM vocabulary_cards WHERE introduced_local_date IS NOT NULL ORDER BY id"))
+        .toEqual([{ id: 1 }, { id: 3 }]);
       rows(state.storage, "UPDATE vocabulary_cards SET buried_until_local_date = '2026-07-20' WHERE id = 1");
       expect(store.startReview(now).snapshot!.queue.map((item) => item.card.id)).toEqual([3]);
       expect(rows(state.storage, "SELECT introduced_local_date FROM vocabulary_cards WHERE id = 1"))
@@ -980,9 +1000,9 @@ describe("VocabularyStore finalization", () => {
       const { prompt, result } = answerCurrent(store, ReviewRating.GOOD, now);
       expect(result.status).toBe(FinalizeStatus.COMPLETED);
       expect(result.transition!.after.repetitions).toBe(1);
-      expect(store.getEntry("obdurate")).toMatchObject({
+      expect(readInspectorData(state.storage, now.toISOString()).entries[0]).toMatchObject({
         lastReviewed: "2026-07-20T10:00:00Z",
-        reviewStatus: "reviewed",
+        status: "learning",
       });
       expect(rows(state.storage, "SELECT source FROM review_attempts")).toEqual([{ source: "review" }]);
 
@@ -1035,18 +1055,28 @@ describe("VocabularyStore finalization", () => {
     });
   });
 
-  it("releases a replayed new card on exit without modifying its audit history", async () => {
+  it("preserves migrated audit fields through finalization, replay and release on exit", async () => {
     await runInDurableObject(stub(), (_instance, state) => {
       const store = new VocabularyStore(state.storage, "UTC");
       seedEntries(store, 1);
+      const legacy = { lastReviewed: "2026-06-02T10:00:00.123456Z", reviewStatus: "reviewed" };
+      rows(state.storage, `UPDATE vocabulary_entries SET last_reviewed = ?, review_status = ? WHERE id = 1`,
+        legacy.lastReviewed, legacy.reviewStatus);
       const now = new Date("2026-07-20T10:00:00Z");
       store.startReview(now);
       answerCurrent(store, ReviewRating.AGAIN, now, {
         grade: EvaluationGrade.INCORRECT, feedback: "Wrong.",
       }, "good");
       const original = rows(state.storage, "SELECT * FROM review_attempts");
+      expect(store.getEntryById(1)).toMatchObject(legacy);
+      expect(readInspectorData(state.storage, now.toISOString()).entries[0]).toMatchObject({
+        lastReviewed: "2026-07-20T10:00:00Z", status: "learning",
+      });
       expect(store.replayWrongAnswers(now)?.corrections[0]?.applied).toBe(true);
-      expect(store.getEntryById(1)).toMatchObject({ lastReviewed: null, reviewStatus: "new" });
+      expect(store.getEntryById(1)).toMatchObject(legacy);
+      expect(readInspectorData(state.storage, now.toISOString()).entries[0]).toMatchObject({
+        lastReviewed: legacy.lastReviewed, status: "unseen",
+      });
       expect(store.currentPromptPlan(now)?.context.queueItem.card.state).toBe("new");
       expect(store.exitStudy(now)).toBe(StudyMutationStatus.COMPLETED);
       expect(rows(state.storage, "SELECT introduced_local_date FROM vocabulary_cards WHERE id = 1"))
@@ -1069,16 +1099,16 @@ describe("VocabularyStore finalization", () => {
         grade: EvaluationGrade.INCORRECT, feedback: "Wrong.",
       }, "hard");
       expect(store.replayWrongAnswers(tomorrow)?.corrections[0]?.applied).toBe(true);
-      expect(store.getEntryById(1)).toMatchObject({
+      expect(readInspectorData(state.storage, tomorrow.toISOString()).entries[0]).toMatchObject({
         lastReviewed: "2026-07-20T10:00:00Z",
-        reviewStatus: "reviewed",
+        status: "learning",
       });
       store.exitStudy(tomorrow);
       expect(store.startReview(tomorrow).snapshot!.queue.map((item) => item.card.id)).toEqual([2]);
       store.exitStudy(tomorrow);
       rows(state.storage, `INSERT INTO study_sessions(mode, status, started_at, completed_at, local_date)
         VALUES ('review', 'completed', ?, ?, '2026-07-21')`, tomorrow.toISOString(), tomorrow.toISOString());
-      expect(store.runIntroductionMaintenance()).toBe(0);
+      store.runCardMaintenance();
       expect(rows(state.storage, "SELECT introduced_local_date FROM vocabulary_cards WHERE id = 2"))
         .toEqual([{ introduced_local_date: "2026-07-21" }]);
     });

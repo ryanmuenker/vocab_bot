@@ -37,6 +37,9 @@ PACKAGE_SHA256 = "8aede4745783c0a1b8d1718697e2c515ea444a1ee1e61e6cf343bdb90a2398
 LOCAL = ZoneInfo("Asia/Kuala_Lumpur")
 RATING = {"again": 1, "hard": 2, "good": 3, "easy": 4}
 SECOND = timedelta(seconds=1)
+CALENDAR_PERIODS = (3, 7, 30, 100, 365, 3650, 36500)
+ENTITY_CODES = (("card_id", 24, 12), ("note_id", 36, 12),
+                ("deck_id", 48, 8), ("preset_id", 56, 8))
 
 
 def load_model(archive: Path, directory: str):
@@ -80,13 +83,15 @@ class CardHistory:
 class Features:
     """Upstream 92-column schema. Queries read but never advance any counters."""
 
-    def __init__(self):
+    def __init__(self, calendar_offsets=(0,) * len(CALENDAR_PERIODS)):
+        self.calendar_offsets = calendar_offsets
         self.cards: dict[int, CardHistory] = {}
         self.day = self.new_today = self.reviews_today = self.reviews = 0
         self.codes = {}
         self.rng = random.Random(42)
 
-    def row(self, ids, day: int, seconds: int, rating: int = 0, duration_ms: int | None = None):
+    def row(self, ids, day: int, seconds: int, rating: int = 0, duration_ms: int | None = None,
+            state: int | None = None):
         cid = ids["card_id"]
         prev = self.cards.get(cid)
         days = day - prev.last_day if prev else -1
@@ -109,20 +114,22 @@ class Features:
             if duration_ms is not None:
                 x[8] = (math.log(10 + duration_ms) - 8.9) / 1.07
             x[8 + rating] = 1
+            if state is not None:
+                x[22] = state - 2
             self.day, self.new_today, self.reviews_today = day, new_today, reviews_today + 1
             self.reviews += 1
             self.cards[cid] = CardHistory(first, day, total_seconds,
                                           len(self.cards) + (prev is None), self.reviews)
         else:
             x[23] = 1
-        for key, start, size in (("card_id", 24, 12), ("note_id", 36, 12),
-                                 ("deck_id", 48, 8), ("preset_id", 56, 8)):
+        for key, start, size in ENTITY_CODES:
             entity = key, ids[key]
             if entity not in self.codes:
                 self.codes[entity] = [self.rng.randrange(4) - 1.5 for _ in range(size)]
             x[start:start + size] = self.codes[entity]
-        for i, period in enumerate((3, 7, 30, 100, 365, 3650, 36500)):
-            x[64 + 4*i:68 + 4*i] = *cycle(day, period), *cycle(first, period)
+        for i, period in enumerate(CALENDAR_PERIODS):
+            offset = self.calendar_offsets[i]
+            x[64 + 4*i:68 + 4*i] = *cycle(day + offset, period), *cycle(first + offset, period)
         return x
 
 
@@ -134,21 +141,37 @@ def parity(model, directory: Path) -> dict:
         with np.load(path, allow_pickle=False) as data:
             v = {k: data[k] for k in data.files if k.startswith(("raw_", "id_"))
                  or k in ("skip", "features", "fp32_p_imm")}
-        features, store = Features(), model.new_store()
+        first = v["features"][0]
+        offsets = [
+            round(math.atan2(first[64 + 4*i], first[65 + 4*i]) * period / math.tau)
+            - int(v["raw_day_offset"][0])
+            for i, period in enumerate(CALENDAR_PERIODS)
+        ]
+        features, store = Features(offsets), model.new_store()
         for i, expected in enumerate(v["features"]):
             ids = {s["name"]: int(v["id_" + s["name"]][i]) for s in model.spec["streams"]}
+            for key, start, size in ENTITY_CODES:
+                features.codes.setdefault((key, ids[key]), expected[start:start + size])
             x = features.row(ids, int(v["raw_day_offset"][i]), int(v["raw_elapsed_seconds"][i]),
-                             int(v["raw_rating"][i]), int(v["raw_duration"][i]))
-            x[24:] = expected[24:]
-            x[22] = expected[22]
-            max_input = max(max_input, float(np.max(np.abs(x - expected))))
+                             int(v["raw_rating"][i]), int(v["raw_duration"][i]), int(v["raw_state"][i]))
+            error = float(np.max(np.abs(x - expected)))
+            if not error < 1e-5:
+                raise ValueError(f"Synthetic input parity failed: {path.name} row {i}, {error=}")
+            max_input = max(max_input, error)
             heads = model.step(x, ids, bool(v["skip"][i]), store)
             p, _ = model.instant(heads)
-            max_output = max(max_output, abs(p - float(v["fp32_p_imm"][i])))
+            error = abs(p - float(v["fp32_p_imm"][i]))
+            if not error < 1e-5:
+                raise ValueError(f"Synthetic Instant parity failed: {path.name} row {i}, {error=}")
+            max_output = max(max_output, error)
             rows += 1
-    if not rows or max(max_input, max_output) >= 1e-5:
-        raise ValueError(f"Synthetic parity failed: {rows=} {max_input=} {max_output=}")
-    return dict(rows=rows, max_input_error=max_input, max_instant_error=max_output)
+    if not rows:
+        raise ValueError("No synthetic parity rows")
+    return dict(rows=rows, max_input_error=max_input, max_instant_error=max_output,
+                fixture_only={
+                    "24-63": "Random entity codes taken on first occurrence; reuse checked",
+                    "64-91": "Only random calendar offsets inferred from row 0; both cycles checked",
+                })
 
 
 def fsrs(attempt, shown: datetime) -> float:
@@ -175,6 +198,37 @@ class Prediction:
     clean: bool
 
 
+def _broken_cards(attempts, cards, counts):
+    fields = (
+        ("afterState", "beforeState", "state"),
+        ("afterStability", "beforeStability", "stability"),
+        ("afterDifficulty", "beforeDifficulty", "difficulty"),
+        ("afterRepetitions", "beforeRepetitions", "repetitions"),
+        ("afterLapses", "beforeLapses", "lapses"),
+        ("afterLastReviewAt", "beforeLastReviewAt", "lastReviewAt"),
+        ("afterRawDueAt", "beforeDueAt", "dueAt"),
+        ("afterEffectiveDueAt", "beforeEffectiveDueAt", "effectiveDueAt"),
+    )
+    following, broken = {}, set()
+    for attempt in reversed(attempts):
+        cid = attempt["cardId"]
+        successor = following.get(cid)
+        for after, before, card_field in fields:
+            recorded = attempt[after]
+            current = successor[before] if successor else cards[cid][card_field]
+            if recorded == current:
+                continue
+            if after.endswith("At") and current is not None:
+                if (datetime.fromisoformat(recorded).isoformat(timespec="milliseconds") ==
+                        datetime.fromisoformat(current).isoformat(timespec="milliseconds")):
+                    continue
+            counts["state_discontinuities" if successor else "final_card_mismatches"] += 1
+            broken.add(cid)
+            break
+        following[cid] = attempt
+    return broken
+
+
 def replay(model, snapshot):
     cards = {c["id"]: c for c in snapshot["cards"]}
     prompts = {p["id"]: p for p in snapshot["studyPrompts"]}
@@ -184,13 +238,19 @@ def replay(model, snapshot):
                       key=lambda a: (datetime.fromisoformat(a["reviewedAt"]), a["id"]))
     features, store = Features(), model.new_store()
     counts, predictions = Counter(), []
-    last_answer, last_attempt, broken = {}, {}, set()
+    broken = _broken_cards(attempts, cards, counts)
+    last_answer = {}
     origin = previous = None
     for a in attempts:
         cid = a["cardId"]
         card = cards[cid]
         ids = dict(card_id=cid, note_id=card["entryId"], deck_id=1, preset_id=1, user_id=1)
-        mode = "migration" if a["source"] == "migration" else modes[a["sessionId"]]
+        if a["source"] == "migration":
+            mode = "migration"
+        elif a["sessionId"] is None or a["queueItemId"] is None or a["promptId"] is None:
+            mode = "incomplete"
+        else:
+            mode = modes[a["sessionId"]]
         reviewed = datetime.fromisoformat(a["reviewedAt"])
         prompt = prompts.get(a["promptId"])
         shown = datetime.fromisoformat(prompt["deliveredAt"]) if prompt else reviewed
@@ -199,12 +259,6 @@ def replay(model, snapshot):
         day = shown.astimezone(LOCAL).date()
         origin = origin or day
         last = last_answer.get(cid)
-        prior = last_attempt.get(cid)
-        if prior and (prior["afterState"] != a["beforeState"] or
-                      prior["afterStability"] != a["beforeStability"] or
-                      prior["afterRepetitions"] != a["beforeRepetitions"]):
-            broken.add(cid)
-            counts["state_discontinuities"] += 1
         if mode != "review":
             counts[mode] += 1
         elif (a["isSameSessionRetry"] or a["retryOfAttemptId"] is not None or
@@ -213,8 +267,6 @@ def replay(model, snapshot):
         elif not last or a["beforeState"] == "new":
             counts["first"] += 1
         else:
-            if not prompt:
-                raise ValueError("No pre-answer prompt time")
             query = features.row(ids, (day - origin).days, (shown - last) // SECOND)
             prob, _ = model.instant(model.step(query, ids, True, store))
             baseline = fsrs(a, shown)
@@ -233,7 +285,7 @@ def replay(model, snapshot):
                               (answered - last) // SECOND if last else -1,
                               RATING[a["rating"]], duration)
         model.step(update, ids, False, store)
-        last_answer[cid], last_attempt[cid], previous = answered, a, reviewed
+        last_answer[cid], previous = answered, reviewed
     return predictions, counts
 
 

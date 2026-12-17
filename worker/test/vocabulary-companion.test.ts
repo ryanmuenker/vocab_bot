@@ -142,6 +142,7 @@ interface Transport {
   readonly releaseWikimedia: () => void;
   readonly textFailureCalls: Set<number>;
   photoGate: Promise<void> | null;
+  textGate: Promise<void> | null;
   telegramFailAfterCall: number | null;
   telegramFails: boolean;
   modelStatus: number;
@@ -160,6 +161,7 @@ interface Transport {
     | "success"
     | "api-reject"
     | "reject-file-id"
+    | "rate-limit"
     | "malformed"
     | "missing-photo"
     | "fetch-reject"
@@ -206,6 +208,7 @@ function transport(): Transport {
     waitForPhoto: () => photoStarted,
     textFailureCalls: new Set<number>(),
     photoGate: null,
+    textGate: null,
     telegramFails: false,
     telegramFailAfterCall: null,
     modelStatus: 200,
@@ -348,6 +351,9 @@ function transport(): Transport {
           return jsonResponse({ ok: false });
         }
         if (state.telegramPhotoMode === "api-reject") return jsonResponse({ ok: false });
+        if (state.telegramPhotoMode === "rate-limit") {
+          return jsonResponse({ ok: false, parameters: { retry_after: 40 } }, 429);
+        }
         if (state.telegramPhotoMode === "missing-photo") {
           return jsonResponse({ ok: true, result: { message_id: ++messageId } });
         }
@@ -367,6 +373,7 @@ function transport(): Transport {
       }
       textCall += 1;
       textAttempts.push(body.text!);
+      if (state.textGate !== null) await state.textGate;
       sequence.push("text");
       if (
         state.telegramFails ||
@@ -831,6 +838,96 @@ describe("VocabularyCompanion optional photo delivery", () => {
     ]);
   });
 
+  it("keeps effort choices when a pending reply prevents accepting a typed rating", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "success";
+    const stub = companion("pending-rating");
+    await stub.enqueueTelegramUpdate(message(1, "Street"));
+    await drain(stub);
+    await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+    await stub.enqueueTelegramUpdate(message(2, "/review", "2030-07-23T04:01:00Z"));
+    await drain(stub);
+    let release!: () => void;
+    io.photoGate = new Promise<void>(resolve => { release = resolve; });
+    await stub.enqueueTelegramUpdate(message(3, "an object beside a street", "2030-07-23T04:02:00Z"));
+    const alarm = runDurableObjectAlarm(stub);
+    await vi.waitFor(() => expect(io.photoCalls()).toBe(2));
+    await stub.enqueueTelegramUpdate(message(4, "ok", "2030-07-23T04:02:01Z"));
+    await stub.enqueueTelegramUpdate(message(5, "good", "2030-07-23T04:02:02Z"));
+    release();
+    await alarm;
+    await drain(stub);
+    expect(io.sent).toContain("Choose effort: Hard or Good or Easy.");
+    expect(io.keyboards.at(-1)?.buttons.map(button => button.text)).toEqual(["Hard", "Good", "Easy"]);
+    expect((await stub.exportSnapshot())?.reviewAttempts).toEqual([]);
+  });
+
+  it("honors a photo rate limit without invalidating the cached receipt or retrying the URL", async () => {
+    const io = transport();
+    io.definitionVisual = PROVIDER_VISUAL;
+    io.wikimediaMode = "success";
+    const stub = companion("photo-retry-after");
+    await stub.enqueueTelegramUpdate(message(1, "Street"));
+    await drain(stub);
+    await vi.waitFor(() => expect(io.photos).toHaveLength(1));
+    await stub.enqueueTelegramUpdate(message(2, "/review", "2030-07-23T04:01:00Z"));
+    await drain(stub);
+    io.telegramPhotoMode = "rate-limit";
+    await stub.enqueueTelegramUpdate(message(3, "idk", "2030-07-23T04:02:00Z"));
+    const start = Date.now();
+    await runDurableObjectAlarm(stub);
+    expect(io.photoCalls()).toBe(2);
+    expect(await runInDurableObject(stub, (_instance, state) =>
+      state.storage.sql.exec("SELECT telegram_file_id FROM vocabulary_entry_images").one().telegram_file_id
+    )).toBe("photo-file");
+    expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm()))
+      .toBeGreaterThanOrEqual(start + 40_000);
+    await runDurableObjectAlarm(stub);
+    expect(io.sent.at(-1)).toContain("Grade: Incorrect");
+    vi.setSystemTime(start + 40_001);
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("What does 'Street' mean?");
+  });
+
+  it("sends the next question after deletion of the illustrated entry between chunks", async () => {
+    const io = transport();
+    const stub = companion("delete-between-chunks");
+    const initial = library(2);
+    await stub.importSnapshot({
+      ...initial,
+      senses: [{ ...initial.senses[0]!, definition: "An object beside a paved street." }, initial.senses[1]!],
+    });
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(`INSERT INTO vocabulary_entry_images
+        (entry_id, sense_id, category, query, description, origin, created_at, updated_at)
+        VALUES (1, 1, 'object', 'street object', 'An object beside a paved street.', 'capture',
+                '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z')`);
+    });
+    io.wikimediaMode = "success";
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(2, "idk"));
+    await runDurableObjectAlarm(stub);
+    expect(io.sent.at(-1)).toContain("Grade: Incorrect");
+    expect(io.sent.at(-1)).not.toContain("word-2");
+    await stub.deleteEntries({ normalizedTexts: ["word-1"] });
+    await evictDurableObject(stub);
+    io.telegramFails = true;
+    await runDurableObjectAlarm(stub);
+    expect(await runInDurableObject(stub, (_instance, state) =>
+      state.storage.sql.exec("SELECT status FROM study_prompts").one().status
+    )).toBe("prepared");
+    io.telegramFails = false;
+    await drain(stub);
+    expect(io.sent.at(-1)).toContain("What does 'word-2' mean?");
+    expect(io.sent.filter(text => text.includes("Grade: Incorrect"))).toHaveLength(1);
+    const snapshot = (await stub.exportSnapshot())!;
+    expect(snapshot.studyPrompts[0]?.status).toBe("delivered");
+    expect(snapshot.deliveryAttempts.at(-1)?.outboundDeliveryId?.split(",").at(-1))
+      .toBe(String(io.keyboards.at(-1)?.messageId));
+  });
+
   it("accepts a rating sent after the grade arrives but before the image and effort choices", async () => {
     const io = transport();
     io.definitionVisual = PROVIDER_VISUAL;
@@ -958,7 +1055,7 @@ describe("VocabularyCompanion optional photo delivery", () => {
     )).toBe("photo-file");
   });
 
-  it("does not show the image of another sense after a reverse answer", async () => {
+  it.each([false, true])("avoids a different reverse sense image (replaced during retry: %s)", async (replace) => {
     const io = transport();
     const stub = companion("reverse-other-sense");
     const initial = library(5);
@@ -978,9 +1075,23 @@ describe("VocabularyCompanion optional photo delivery", () => {
         VALUES (1, 6, 'object', 'street object', 'An object beside a paved street.', 'capture',
                 '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z')`);
     });
+    if (replace) {
+      await runInDurableObject(stub, (_instance, state) => {
+        state.storage.sql.exec("UPDATE vocabulary_entry_images SET sense_id = 1");
+      });
+      io.telegramFails = true;
+    }
     await stub.enqueueTelegramUpdate(message(2, "word-1"));
+    if (replace) {
+      await runDurableObjectAlarm(stub);
+      await runInDurableObject(stub, (_instance, state) => {
+        state.storage.sql.exec("UPDATE vocabulary_entry_images SET sense_id = 6");
+      });
+      await evictDurableObject(stub);
+      io.telegramFails = false;
+    }
     await drain(stub);
-    expect(io.sent.at(-1)).toContain("Grade: Correct");
+    expect(io.sent.join("\n")).toContain("Grade: Correct");
     expect(io.sent.at(-1)).toContain("Choose effort:");
     expect(io.wikimediaCalls()).toBe(0);
     expect(io.photoCalls()).toBe(0);
@@ -1582,6 +1693,27 @@ describe("Telegram study buttons", () => {
     expect((await stub.exportSnapshot())?.reviewAttempts.map(a => a.rating)).toEqual(["again", "good", "hard"]);
   });
 
+  it("drops a queued question when grading changes the phase before /review is delivered", async () => {
+    const io = transport();
+    const stub = companion("phase-after-grade");
+    await stub.importSnapshot(library(2));
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    await drain(stub);
+    await stub.enqueueTelegramUpdate(message(2, "definition one"));
+    await stub.enqueueTelegramUpdate(message(3, "/review"));
+    await runDurableObjectAlarm(stub);
+    await evictDurableObject(stub);
+    await drain(stub);
+    expect(io.sent).toHaveLength(2);
+    expect(io.sent[1]).toContain("Grade: Correct");
+    const keyboard = io.keyboards[1]!;
+    expect(await stub.enqueueTelegramCallback({
+      ...message(4, keyboard.buttons[1]!.callback_data), messageId: keyboard.messageId,
+    })).toBe("enqueued");
+    await drain(stub);
+    expect((await stub.exportSnapshot())?.reviewAttempts.map(a => a.rating)).toEqual(["good"]);
+  });
+
   it("does not apply a second answer as a rating before feedback arrives", async () => {
     const io = transport();
     const stub = companion("racing-answers");
@@ -1602,11 +1734,41 @@ describe("Telegram study buttons", () => {
 });
 
 describe("VocabularyCompanion delivery gating", () => {
-  it("retries receipt persistence after eviction without sending the question twice", async () => {
+  it("rejects a late Telegram receipt when deletion reuses the prompt id", async () => {
+    const io = transport();
+    const stub = companion("late-receipt");
+    await stub.importSnapshot(library(2));
+    let release!: () => void;
+    io.textGate = new Promise<void>(resolve => { release = resolve; });
+    await stub.enqueueTelegramUpdate(message(1, "/review"));
+    const alarm = runDurableObjectAlarm(stub);
+    await vi.waitFor(() => expect(io.textAttempts[0]).toContain("word-1"));
+    await stub.deleteEntries({ normalizedTexts: ["word-1"] });
+    await stub.enqueueTelegramUpdate(message(2, "/review"));
+    release();
+    await alarm;
+    expect(await runInDurableObject(stub, (_instance, state) =>
+      state.storage.sql.exec("SELECT id, status FROM study_prompts").one()
+    )).toEqual({ id: 1, status: "prepared" });
+    const old = io.keyboards[0]!;
+    expect(await stub.enqueueTelegramCallback({
+      ...message(3, old.buttons[1]!.callback_data), messageId: old.messageId,
+    })).toBe("stale");
+    await drain(stub);
+    expect(io.sent[1]).toContain("word-2");
+    const snapshot = (await stub.exportSnapshot())!;
+    expect(snapshot.deliveryAttempts.filter(d => d.status === "delivered").map(d => d.outboundDeliveryId))
+      .toEqual(["1002"]);
+  });
+
+  it.each([0, 9])("retries receipt persistence after eviction without resending after %i failures", async (failures) => {
     const io = transport();
     const stub = companion("receipt-retry");
     await stub.importSnapshot(library(2));
     await stub.enqueueTelegramUpdate(message(1, "/review"));
+    io.telegramFails = true;
+    await drain(stub, failures);
+    io.telegramFails = false;
     await runInDurableObject(stub, (_instance, state) => {
       state.storage.sql.exec(`CREATE TRIGGER reject_receipt BEFORE INSERT ON prompt_delivery_attempts
         WHEN NEW.status = 'delivered' BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END`);
@@ -1638,6 +1800,7 @@ describe("VocabularyCompanion delivery gating", () => {
     await stub.enqueueTelegramUpdate(message(1, "/review"));
     expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm()))
       .toBeGreaterThanOrEqual(start + 40_000);
+    vi.setSystemTime(start + 40_001);
     await runDurableObjectAlarm(stub);
     expect(await stub.summary()).toMatchObject({ pendingInbox: 0, failedInbox: 1 });
     expect((await stub.exportSnapshot())?.studyPrompts[0]?.status).toBe("prepared");

@@ -75,8 +75,7 @@ const RETIRED_OFFSET = 200_000;
 const MAX_REVERSE_CARDS_PER_ENTRY = 3;
 const SEMANTIC_TOKEN_PATTERN = /[\p{Letter}\p{Number}]+/gu;
 const NO_PROTECTED_REVERSE_SENSES: ReadonlySet<number> = new Set();
-const REVERSE_CARD_CAP_MIGRATION = "reverse-card-cap-v1";
-const INTRODUCTION_MIGRATION = "stranded-introductions-v1";
+const CARD_MAINTENANCE_MIGRATION = "reverse-card-cap-after-introductions-v2";
 
 // Only unanswered original occurrences carry over from an exited review.
 // A skipped retry after /replay is not a carryover.
@@ -849,12 +848,14 @@ export class VocabularyStore {
   }
 
   /** Match the literal displayed row, not a folded equivalent or a reused id. */
-  deleteEntryById(id: number, expectedDisplayText: string): DeleteEntriesResult {
+  deleteEntryById(id: number, expectedDisplayText: string, expectedDateAdded: string): DeleteEntriesResult {
     return this.storage.transactionSync(() => {
       const row = oneOrNull(this.sql.exec<{ normalized_text: string }>(
-        "SELECT normalized_text FROM vocabulary_entries WHERE id = ? AND display_text = ?",
+        `SELECT normalized_text FROM vocabulary_entries
+         WHERE id = ? AND display_text = ? AND date_added = ?`,
         id,
         expectedDisplayText,
+        expectedDateAdded,
       ));
       if (row === null) return { deleted: [], notFound: [expectedDisplayText] };
       return this.deleteEntries([row.normalized_text]);
@@ -1045,17 +1046,12 @@ export class VocabularyStore {
     this.storage.transactionSync(() => this.insertCards(entryId, now));
   }
 
-  /** Repair historical introductions only when no practice or live work exists. */
-  repairUnqueuedIntroductions(): number {
-    return this.storage.transactionSync(() => this.releaseIntroductions());
-  }
-
   /**
    * During maintenance, only touch cards with no attempts and either no queue
    * history or exclusively skipped occurrences. On a session transition we
    * also know which skipped cards replay restored to new despite an audit row.
    */
-  private releaseIntroductions(sessionId?: number): number {
+  private releaseIntroductions(sessionId?: number): void {
     const scope = sessionId === undefined
       ? `NOT EXISTS (SELECT 1 FROM review_attempts a WHERE a.card_id = c.id)
          AND NOT EXISTS (
@@ -1080,40 +1076,16 @@ export class VocabularyStore {
          )`,
       ...(sessionId === undefined ? [] : [sessionId]),
     ));
-    return this.sql.exec<{ count: number }>("SELECT changes() AS count").one().count;
   }
 
-  runIntroductionMaintenance(): number {
-    return this.storage.transactionSync(() => {
-      const pending = oneOrNull(this.sql.exec<{ pending: number }>(
-        `SELECT 1 AS pending WHERE NOT EXISTS (
-           SELECT 1 FROM maintenance_migrations WHERE name = ?
-         ) AND EXISTS (SELECT 1 FROM vocabulary_cards)`,
-        INTRODUCTION_MIGRATION,
-      ));
-      if (pending === null) return 0;
-      const repaired = this.releaseIntroductions();
-      this.recordMaintenance(INTRODUCTION_MIGRATION);
-      return repaired;
-    });
-  }
-
-  /** Run the reverse-card migration once for a populated Durable Object. */
-  runReverseCardCapMaintenance(): number {
-    const applied = oneOrNull(
-      this.sql.exec<{ present: number }>(
-        "SELECT 1 AS present FROM maintenance_migrations WHERE name = ?",
-        REVERSE_CARD_CAP_MIGRATION,
-      ),
-    );
-    if (applied !== null) return 0;
-    const hasCards = oneOrNull(
-      this.sql.exec<{ id: number }>("SELECT id FROM vocabulary_cards LIMIT 1"),
-    );
-    if (hasCards === null) return 0;
-    const deleted = this.pruneUntouchedReverseCards();
-    this.recordMaintenance(REVERSE_CARD_CAP_MIGRATION);
-    return deleted;
+  runCardMaintenance(): void {
+    const pending = oneOrNull(this.sql.exec<{ pending: number }>(
+      `SELECT 1 AS pending WHERE NOT EXISTS (
+         SELECT 1 FROM maintenance_migrations WHERE name = ?
+       ) AND EXISTS (SELECT 1 FROM vocabulary_cards)`,
+      CARD_MAINTENANCE_MIGRATION,
+    ));
+    if (pending !== null) this.normalizeImportedCards();
   }
 
   /** Normalize imported card state even when this database was migrated before. */
@@ -1121,78 +1093,64 @@ export class VocabularyStore {
     this.storage.transactionSync(() => {
       this.releaseIntroductions();
       this.pruneUntouchedReverseCards();
-      this.recordMaintenance(INTRODUCTION_MIGRATION);
-      this.recordMaintenance(REVERSE_CARD_CAP_MIGRATION);
-    });
-  }
-
-  private recordMaintenance(name: string): void {
-    all(
       this.sql.exec(
         `INSERT OR IGNORE INTO maintenance_migrations (name, applied_at)
          VALUES (?, ?)`,
-        name,
+        CARD_MAINTENANCE_MIGRATION,
         isoTimestamp(new Date()),
-      ),
-    );
+      );
+    });
   }
 
   /**
    * Remove only surplus reverse cards that have never entered the learning
    * lifecycle. Queue membership or review history always wins over the cap.
    */
-  pruneUntouchedReverseCards(): number {
-    return this.storage.transactionSync(() => {
-      const entryIds = all(
-        this.sql.exec<{ entry_id: number }>(
-          `SELECT entry_id
-           FROM vocabulary_cards
-           WHERE direction = 'reverse'
-           GROUP BY entry_id
-           HAVING COUNT(*) > ?`,
-          MAX_REVERSE_CARDS_PER_ENTRY,
+  private pruneUntouchedReverseCards(): void {
+    const entryIds = this.sql.exec<{ entry_id: number }>(
+      `SELECT entry_id
+       FROM vocabulary_cards
+       WHERE direction = 'reverse'
+       GROUP BY entry_id
+       HAVING COUNT(*) > ?`,
+      MAX_REVERSE_CARDS_PER_ENTRY,
+    ).toArray();
+    for (const { entry_id: entryId } of entryIds) {
+      const senses = all(
+        this.sql.exec<SenseRow>(
+          "SELECT * FROM vocabulary_senses WHERE entry_id = ? ORDER BY id",
+          entryId,
         ),
       );
-      let deleted = 0;
-      for (const { entry_id: entryId } of entryIds) {
-        const senses = all(
-          this.sql.exec<SenseRow>(
-            "SELECT * FROM vocabulary_senses WHERE entry_id = ? ORDER BY id",
-            entryId,
-          ),
-        );
-        const reverseCards = all(
-          this.sql.exec<ReverseCardRetentionRow>(
-            `SELECT c.id, c.sense_id,
-                    CASE WHEN c.state = 'new'
-                              AND c.repetitions = 0
-                              AND c.introduced_local_date IS NULL
-                              AND NOT EXISTS (
-                                SELECT 1 FROM study_queue q WHERE q.card_id = c.id
-                              )
-                              AND NOT EXISTS (
-                                SELECT 1 FROM review_attempts a WHERE a.card_id = c.id
-                              )
-                         THEN 1 ELSE 0 END AS untouched
-             FROM vocabulary_cards c
-             WHERE c.entry_id = ? AND c.direction = 'reverse'
-             ORDER BY c.id`,
-            entryId,
-          ),
-        );
-        const protectedIds = new Set<number>();
-        for (const card of reverseCards) {
-          if (card.untouched !== 1) protectedIds.add(card.sense_id);
-        }
-        const retainedIds = selectReverseSenseIds(senses, protectedIds);
-        for (const card of reverseCards) {
-          if (card.untouched !== 1 || retainedIds.has(card.sense_id)) continue;
-          all(this.sql.exec("DELETE FROM vocabulary_cards WHERE id = ?", card.id));
-          deleted += 1;
-        }
+      const reverseCards = all(
+        this.sql.exec<ReverseCardRetentionRow>(
+          `SELECT c.id, c.sense_id,
+                  CASE WHEN c.state = 'new'
+                            AND c.repetitions = 0
+                            AND c.introduced_local_date IS NULL
+                            AND NOT EXISTS (
+                              SELECT 1 FROM study_queue q WHERE q.card_id = c.id
+                            )
+                            AND NOT EXISTS (
+                              SELECT 1 FROM review_attempts a WHERE a.card_id = c.id
+                            )
+                       THEN 1 ELSE 0 END AS untouched
+           FROM vocabulary_cards c
+           WHERE c.entry_id = ? AND c.direction = 'reverse'
+           ORDER BY c.id`,
+          entryId,
+        ),
+      );
+      const protectedIds = new Set<number>();
+      for (const card of reverseCards) {
+        if (card.untouched !== 1) protectedIds.add(card.sense_id);
       }
-      return deleted;
-    });
+      const retainedIds = selectReverseSenseIds(senses, protectedIds);
+      for (const card of reverseCards) {
+        if (card.untouched !== 1 || retainedIds.has(card.sense_id)) continue;
+        this.sql.exec("DELETE FROM vocabulary_cards WHERE id = ?", card.id);
+      }
+    }
   }
 
   private insertCards(entryId: number, now: Date): void {
@@ -1942,7 +1900,6 @@ export class VocabularyStore {
           throw new StaleWrite();
         }
 
-        this.refreshEntryReview(row.entry_id);
         const today = localDate(now, this.timeZone);
         // One answer settles the whole entry for today: its siblings are buried
         // without touching their due times.
@@ -2287,23 +2244,7 @@ export class VocabularyStore {
         cardId,
       ),
     );
-    this.refreshEntryReview(card.entry_id);
     return true;
-  }
-
-  /** Replay can roll back the latest practice or leave only a reviewed sibling. */
-  private refreshEntryReview(entryId: number): void {
-    all(this.sql.exec(
-      `UPDATE vocabulary_entries
-       SET (last_reviewed, review_status) = (
-         SELECT last_review_at, CASE WHEN last_review_at IS NULL THEN 'new' ELSE 'reviewed' END
-         FROM vocabulary_cards WHERE entry_id = ?
-         ORDER BY julianday(last_review_at) DESC LIMIT 1
-       )
-       WHERE id = ?`,
-      entryId,
-      entryId,
-    ));
   }
 
   /**
