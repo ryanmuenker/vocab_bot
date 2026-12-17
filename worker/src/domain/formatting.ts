@@ -10,6 +10,7 @@ import type {
   VocabularySense,
 } from "./models";
 import { ReplayCorrectionKind } from "./replay";
+import { normalizeReverseAnswer } from "./routing";
 import type { ReplayResult } from "./replay";
 
 /** Directional tests always run a fixed five-card queue. */
@@ -72,8 +73,21 @@ export function formatEntry(entry: VocabularyEntry, footer: string): string {
   return `${entry.displayText}\n\n${senses}\n\n${footer}`;
 }
 
-export function formatHint(entry: VocabularyEntry): string {
-  return `Hint: ${entry.senses[0]!.exampleSentence}`;
+export function formatHint(context: StudyCardContext): string {
+  const { entry, sense } = context;
+  if (context.queueItem.card.direction === CardDirection.FORWARD) {
+    return `Hint: ${entry.senses[0]!.exampleSentence}`;
+  }
+  if (sense === null) throw new Error("reverse hints require a selected sense");
+  const target = entry.displayText.normalize("NFKC").match(/[\p{L}\p{M}\p{N}]+/gu);
+  const fallback = `Hint: ${sense.partOfSpeech}.`;
+  if (!target) return fallback;
+  const pattern = new RegExp(target.join(String.raw`[^\p{L}\p{M}\p{N}]*`), "giu");
+  const example = sense.exampleSentence.normalize("NFKC");
+  const masked = example.replace(pattern, "____");
+  return masked === example || normalizeReverseAnswer(masked).includes(normalizeReverseAnswer(entry.displayText))
+    ? fallback
+    : `Hint: ${masked}`;
 }
 
 export function formatCapture(result: CaptureResultInput): string {

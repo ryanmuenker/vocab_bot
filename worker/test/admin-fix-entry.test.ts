@@ -135,9 +135,31 @@ describe("admin delete-entries surface", () => {
       { displayTexts: [45] },
       { displayTexts: Array.from({ length: 101 }, () => "word") },
       { displayTexts: ["Abscond"], extra: true },
+      { id: 46, displayText: "Harbour" },
+      { id: 46, displayText: "Harbour", dateAdded: 1 },
+      { id: 46, displayText: "Harbour", dateAdded: "invalid" },
     ]) {
       expect((await deleteEntries(body)).status).toBe(400);
     }
+  });
+
+  it("refuses a stale inspector selection and deletes only the selected legacy twin", async () => {
+    const stub = env.VOCABULARY.getByName("123456");
+    await deleteEntries({ displayTexts: ["Abscond", "Abscond\nAbscond", "Harbour"] });
+    await stub.importSnapshot({
+      ...SNAPSHOT,
+      entries: SNAPSHOT.entries.map((entry, index) => {
+        const word = index === 0 ? "don't" : "don’t";
+        return { ...entry, displayText: word, normalizedText: word };
+      }),
+    });
+    const { id, displayText, dateAdded } = (await stub.inspectorData()).entries[1]!;
+    expect((await deleteEntries({ id, displayText: "don't", dateAdded })).status).toBe(409);
+    expect((await deleteEntries({ id, displayText, dateAdded: SNAPSHOT.entries[0]!.dateAdded })).status).toBe(409);
+    expect((await stub.exportSnapshot())!.entries).toHaveLength(2);
+    expect((await deleteEntries({ id, displayText, dateAdded })).status).toBe(200);
+    expect((await stub.exportSnapshot())!.entries).toMatchObject([{ id: 45, displayText: "don't" }]);
+    await deleteEntries({ displayTexts: ["don't"] });
   });
 
   it("deletes exact normalized entries and reports misses", async () => {

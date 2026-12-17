@@ -285,7 +285,7 @@ describe("VocabularyStore entry images", () => {
       expect(store.attachEntryImageReceipt(entry.id, {
         telegramFileId: "premature-file",
         telegramFileUniqueId: "premature-unique",
-      })).toBe(false);
+      }, "https://upload.wikimedia.org/teapot.jpg")).toBe(false);
 
       const intent = store.saveEntryImageIntent(
         entry.id,
@@ -330,11 +330,11 @@ describe("VocabularyStore entry images", () => {
       expect(store.attachEntryImageReceipt(entry.id, {
         telegramFileId: "telegram-file",
         telegramFileUniqueId: "telegram-unique",
-      }, new Date("2026-08-02T10:02:00Z"))).toBe(true);
+      }, "https://upload.wikimedia.org/teapot.jpg", new Date("2026-08-02T10:02:00Z"))).toBe(true);
       expect(store.attachEntryImageReceipt(entry.id, {
         telegramFileId: "replacement-file",
         telegramFileUniqueId: "replacement-unique",
-      })).toBe(false);
+      }, "https://upload.wikimedia.org/teapot.jpg")).toBe(false);
       expect(store.getEntryImage(entry.id)).toMatchObject({
         photoUrl: "https://upload.wikimedia.org/teapot.jpg",
         caption: "A red ceramic teapot",

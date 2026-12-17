@@ -41,7 +41,11 @@ import {
   parseStudyCommand,
 } from "./domain/routing";
 import type { StudyCommand, StudyCommandName } from "./domain/routing";
-import { parseSnapshot, readSnapshot, sha256Snapshot, summarizeSnapshot, writeSnapshot } from "./domain/snapshot";
+import {
+  parseSnapshot, parseVerifiedEnvelope, readSnapshot, restoreSnapshot,
+  sha256Snapshot, SnapshotConflict, streamSnapshotEnvelope, summarizeSnapshot,
+} from "./domain/snapshot";
+import { readSnapshotEnvelope } from "./domain/snapshot-stream";
 import type { SnapshotImport, SnapshotSummary, SnapshotV3 } from "./domain/snapshot";
 import { isTangibleVisualSense, validateVisualIntent } from "./domain/visual-enrichment";
 import {
@@ -51,12 +55,13 @@ import {
   VisualSelectionStatus,
 } from "./integrations/opencode";
 import type { EvaluationResult } from "./integrations/opencode";
-import { splitTelegramMessage, TelegramAdapter } from "./integrations/telegram";
+import { splitTelegramMessage, TelegramAdapter, TelegramSendError } from "./integrations/telegram";
 import { ImageSearchAdapter } from "./integrations/image-search";
 import type { ImageLookupRequest, PhotoCandidate } from "./integrations/image-types";
 import {
   initializeSchema,
   migrateEntryApostrophes,
+  migrateInboxDelivery,
   migrateInboxPhotoEntry,
   migrateInboxVisualIntent,
 } from "./storage/schema";
@@ -118,8 +123,15 @@ const REVERSE_CORRECT_FEEDBACK = "Exact match to the saved entry.";
 const REVERSE_INCORRECT_FEEDBACK = "That does not exactly match the saved entry.";
 const DEFAULT_REVIEW_HOUR = 12;
 const SEND_RETRY_DELAYS_SECONDS = [2, 4, 8, 16, 32, 60, 120, 300, 300, 300] as const;
-const ACTIONABLE_ALARM_DELAY_MS = 1_000;
-const NEXT_REVIEW_PROMPT_DELAY_MS = 1_500;
+const ACTIONABLE_ALARM_DELAY_MS = 150;
+const NEXT_REVIEW_PROMPT_DELAY_MS = 250;
+
+interface StudyControls {
+  readonly eventId: number;
+  readonly messageId: number;
+  readonly promptId: number;
+  readonly actions: readonly string[];
+}
 
 type InboxStatus = "pending" | "waiting" | "ready" | "completed" | "failed";
 type InboxKind = "telegram" | "daily_review";
@@ -132,7 +144,7 @@ type LanePayload =
       readonly normalizedText: string;
     }
   | {
-      readonly lane: "study";
+      readonly lane: "study" | "rating";
       readonly promptId: number;
       readonly answerText: string;
     };
@@ -153,6 +165,8 @@ interface InboxRow extends Record<string, SqlStorageValue> {
   response_text: string | null;
   visual_intent: string | null;
   photo_entry_id: number | null;
+  photo_sense_id: number | null;
+  study_phase: "question" | "evaluation" | null;
   next_chunk_index: number;
   attempt_count: number;
   created_at: string;
@@ -171,6 +185,7 @@ export interface AdmittedTelegramMessage {
 
 interface PhotoDeliveryRequest {
   readonly eventId: number;
+  readonly senseId: number;
   readonly entryId: number;
   readonly fileId: string | null;
   readonly candidate: PhotoCandidate | null;
@@ -180,7 +195,7 @@ interface PhotoDeliveryRequest {
 interface StudyPreparation {
   readonly text: string;
   readonly promptId: number | null;
-  readonly photoEntryId: number | null;
+  readonly photo?: { readonly entryId: number; readonly senseId: number };
 }
 
 function timestamp(now = new Date()): string {
@@ -242,9 +257,32 @@ export class VocabularyCompanion extends DurableObject<Env> {
       initializeSchema(this.ctx.storage.sql);
       migrateInboxVisualIntent(this.ctx.storage.sql);
       migrateInboxPhotoEntry(this.ctx.storage.sql);
+      migrateInboxDelivery(this.ctx.storage.sql);
       migrateEntryApostrophes(this.ctx.storage.sql);
-      this.store.runReverseCardCapMaintenance();
+      this.store.runCardMaintenance();
     });
+  }
+
+  async enqueueTelegramCallback(input: AdmittedTelegramMessage): Promise<Routed | "stale"> {
+    const dedupeKey = `telegram:${input.updateId}`;
+    if (this.findByDedupeKey(dedupeKey) !== null) {
+      await this.rescheduleIfActionable();
+      return "duplicate";
+    }
+    const controls = this.ctx.storage.kv.get<StudyControls>("study-controls");
+    if (!controls || controls.messageId !== input.messageId) return "stale";
+    const action = controls.actions.find((value) => `study:${controls.eventId}:${value}` === input.text);
+    if (!action) return "stale";
+    const context = this.store.currentAnswerContext();
+    if (context?.prompt.id !== controls.promptId || this.pendingStudyInput(controls.promptId)) return "stale";
+    if (context.draft === null) {
+      if (action !== "hint" && action !== SHOW_ANSWER) return "stale";
+    } else if (parseRating(action, allowedRatings(context.draft.evaluation.grade)) === null) {
+      return "stale";
+    }
+    const result = this.routeText(dedupeKey, { ...input, text: action }, new Date(input.receivedAt));
+    await this.rescheduleIfActionable();
+    return result;
   }
 
   async enqueueTelegramUpdate(input: AdmittedTelegramMessage): Promise<Routed> {
@@ -321,14 +359,34 @@ export class VocabularyCompanion extends DurableObject<Env> {
   async importSnapshot(snapshot: SnapshotImport): Promise<SnapshotSummary> {
     const parsed = parseSnapshot(snapshot);
     if (parsed === null) throw new TypeError("Invalid vocabulary snapshot");
-    const inboxCount = this.ctx.storage.sql.exec<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM inbox_events",
-    ).one().count;
-    if (inboxCount !== 0) throw new Error("snapshot import requires empty inbox");
-    writeSnapshot(this.ctx.storage, parsed);
-    this.store.normalizeImportedCards();
-    const imported = readSnapshot(this.ctx.storage);
-    return summarizeSnapshot(imported, await sha256Snapshot(imported));
+    return restoreSnapshot(this.ctx.storage, parsed, () => this.store.normalizeImportedCards());
+  }
+
+  #restoring = false;
+
+  async importSnapshotEnvelope(body: ReadableStream<Uint8Array>): Promise<
+    SnapshotSummary | "invalid" | "too_large" | "conflict"
+  > {
+    if (this.#restoring) return "conflict";
+    this.#restoring = true;
+    try {
+      let value: unknown;
+      try {
+        value = await readSnapshotEnvelope(body);
+      } catch (error) {
+        if (error instanceof RangeError) return "too_large";
+        if (error instanceof SyntaxError || error instanceof TypeError) return "invalid";
+        throw error;
+      }
+      const envelope = await parseVerifiedEnvelope(value);
+      if (envelope === null) return "invalid";
+      return await restoreSnapshot(this.ctx.storage, envelope.snapshot, () => this.store.normalizeImportedCards());
+    } catch (error) {
+      if (error instanceof SnapshotConflict) return "conflict";
+      throw error;
+    } finally {
+      this.#restoring = false;
+    }
   }
 
   async exportSnapshot(): Promise<SnapshotV3 | null> {
@@ -338,8 +396,13 @@ export class VocabularyCompanion extends DurableObject<Env> {
     return unfinished === 0 ? readSnapshot(this.ctx.storage) : null;
   }
 
+  async exportSnapshotEnvelope(): Promise<ReadableStream<Uint8Array> | null> {
+    const snapshot = await this.exportSnapshot();
+    return snapshot === null ? null : streamSnapshotEnvelope(snapshot);
+  }
+
   async inspectorData(): Promise<InspectorData> {
-    return readInspectorData(this.ctx.storage, new Date().toISOString());
+    return readInspectorData(this.ctx.storage, new Date().toISOString(), this.timeZone);
   }
 
   async summary(): Promise<SnapshotSummary & { pendingInbox: number; failedInbox: number }> {
@@ -610,6 +673,10 @@ export class VocabularyCompanion extends DurableObject<Env> {
     };
   }
 
+  async deleteEntryById(id: number, displayText: string, dateAdded: string) {
+    return this.store.deleteEntryById(id, displayText, dateAdded);
+  }
+
   /** Permanently remove complete vocabulary aggregates through the admin RPC. */
   async deleteEntries(input: {
     readonly normalizedTexts: readonly string[];
@@ -639,8 +706,8 @@ export class VocabularyCompanion extends DurableObject<Env> {
     )[0];
     if (event === undefined) return;
     if (event.status === "pending") await this.prepareEvent(event);
-    const retryScheduled = await this.deliverEvent(event.id);
-    if (!retryScheduled) await this.rescheduleIfActionable();
+    await this.deliverEvent(event.id);
+    await this.rescheduleIfActionable();
   }
 
   // ------------------------------------------------------------ inbound routing
@@ -817,9 +884,6 @@ export class VocabularyCompanion extends DurableObject<Env> {
   private routeText(dedupeKey: string, input: AdmittedTelegramMessage, now: Date): Routed {
     const awaiting = this.store.awaitingRating();
     if (awaiting !== null) {
-      if (this.latestTargetWasDelivered(awaiting.id)) {
-        return this.insertStudyAnswer(dedupeKey, awaiting.id, input);
-      }
       const context = this.store.currentAnswerContext();
       if (context === null || context.draft === null) {
         return this.insertReadyEvent(
@@ -830,10 +894,21 @@ export class VocabularyCompanion extends DurableObject<Env> {
           null,
         );
       }
-      const evaluation = formatStudyEvaluation(
-        context,
-        allowedRatings(context.draft.evaluation.grade),
-      );
+      const choices = allowedRatings(context.draft.evaluation.grade);
+      const feedback = this.latestTarget(awaiting.id);
+      if (feedback?.status === "completed" || (feedback?.status === "ready" && feedback.next_chunk_index > 0)) {
+        if (feedback.status === "ready" && feedback.photo_sense_id !== null &&
+            !this.pendingStudyInput(awaiting.id) && parseRating(input.text, choices) !== null &&
+            feedback.response_text !== null) {
+          const suffix = `\n\n${formatStudyEffortChoices(choices)}`;
+          if (feedback.response_text.endsWith(suffix) &&
+              splitTelegramMessage(feedback.response_text.slice(0, -suffix.length)).length === feedback.next_chunk_index) {
+            this.completeDelivery(feedback.id);
+          }
+        }
+        return this.insertStudyAnswer(dedupeKey, awaiting.id, input, "rating");
+      }
+      const evaluation = formatStudyEvaluation(context, choices);
       const response =
         "Your previous evaluation was not delivered, so this message was not used as a rating.\n\n" +
         `${evaluation}\n\n` +
@@ -851,13 +926,13 @@ export class VocabularyCompanion extends DurableObject<Env> {
     const answerable = this.store.answerablePrompt();
     if (answerable !== null) {
       if (!isHintRequest(input.text)) {
-        return this.insertStudyAnswer(dedupeKey, answerable.id, input);
+        return this.insertStudyAnswer(dedupeKey, answerable.id, input, "study");
       }
       const context = this.store.currentAnswerContext();
       return this.insertReadyEvent(
         dedupeKey,
         "telegram",
-        context === null ? REVIEW_ERROR_REPLY : formatHint(context.entry),
+        context === null ? REVIEW_ERROR_REPLY : formatHint(context),
         input.receivedAt,
         null,
       );
@@ -920,13 +995,25 @@ export class VocabularyCompanion extends DurableObject<Env> {
     return this.routeCapture(dedupeKey, input);
   }
 
+  private pendingStudyInput(promptId: number): boolean {
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM inbox_events WHERE status = 'pending' AND prepared_target_id = ? LIMIT 1",
+      promptId,
+    ).next().done === false;
+  }
+
   private insertStudyAnswer(
     dedupeKey: string,
     promptId: number,
     input: AdmittedTelegramMessage,
+    lane: "study" | "rating",
   ): Routed {
-    const payload: LanePayload = { lane: "study", promptId, answerText: input.text };
-    this.insertEvent(dedupeKey, "telegram", "pending", payload, null, null, null, input.receivedAt);
+    if (this.pendingStudyInput(promptId)) {
+      return this.insertReadyEvent(dedupeKey, "telegram",
+        "I'm still processing your previous reply. This message wasn't graded or saved.", input.receivedAt, null);
+    }
+    const payload: LanePayload = { lane, promptId, answerText: input.text };
+    this.insertEvent(dedupeKey, "telegram", "pending", payload, null, promptId, null, input.receivedAt);
     return "enqueued";
   }
 
@@ -1025,14 +1112,14 @@ export class VocabularyCompanion extends DurableObject<Env> {
       return;
     }
     const now = new Date(event.created_at);
-    const prepared = await this.prepareStudyAnswer(payload.promptId, payload.answerText, now);
-    this.readyEvent(event.id, prepared.text, prepared.promptId, prepared.photoEntryId);
+    const prepared = await this.prepareStudyAnswer(event.id, payload, now);
+    this.readyEvent(event.id, prepared.text, prepared.promptId, prepared.photo);
     await this.recordDeliveryIntent(event.dedupe_key, now);
   }
 
   private async prepareCapture(event: InboxRow, displayText: string): Promise<void> {
     const definition = await this.provider.defineEntry(displayText);
-    let photoEntryId: number | null = null;
+    let photo: StudyPreparation["photo"];
     let response: string;
     if (definition.status === DefinitionStatus.NOT_FOUND) {
       response = NOT_FOUND_REPLY;
@@ -1057,13 +1144,13 @@ export class VocabularyCompanion extends DurableObject<Env> {
               definition.visualIntent,
               EntryImageOrigin.CAPTURE,
             );
-            if (image !== null) photoEntryId = result.entry.id;
+            if (image !== null) photo = image;
           }
         }
       }
     }
     this.ctx.storage.transactionSync(() => {
-      this.readyEvent(event.id, response, null, photoEntryId);
+      this.readyEvent(event.id, response, null, photo);
       const followers = rows(
         this.ctx.storage.sql.exec<{ id: number }>(
           "SELECT id FROM inbox_events WHERE status = 'waiting' AND coalesced_to_event_id = ? ORDER BY id",
@@ -1079,61 +1166,65 @@ export class VocabularyCompanion extends DurableObject<Env> {
    * fresh answer, or settle an evaluated one with an effort rating.
    */
   private async prepareStudyAnswer(
-    promptId: number,
-    answerText: string,
+    eventId: number,
+    { promptId, answerText, lane }: Exclude<LanePayload, { lane: "capture" }>,
     now: Date,
   ): Promise<StudyPreparation> {
     const context = this.store.currentAnswerContext();
     if (context === null) {
-      return { text: NO_ACTIVE_REPLY, promptId: null, photoEntryId: null };
+      return { text: NO_ACTIVE_REPLY, promptId: null };
     }
-    if (context.prompt.id !== promptId) {
-      return { text: STALE_PROMPT_REPLY, promptId: null, photoEntryId: null };
+    if (context.prompt.id !== promptId || (lane === "rating") !== (context.draft !== null)) {
+      return { text: STALE_PROMPT_REPLY, promptId: null };
     }
 
     if (context.draft !== null) {
       const choices = allowedRatings(context.draft.evaluation.grade);
       if (context.draft.evaluation.grade === EvaluationGrade.INCORRECT) {
-        return { ...this.settleStudyStep(context, "again", now), photoEntryId: null };
+        return this.settleStudyStep(context, "again", now);
       }
       const rating = parseRating(answerText, choices);
       if (rating === null) {
-        return { text: INVALID_RATING_REPLY, promptId: null, photoEntryId: null };
+        return { text: INVALID_RATING_REPLY, promptId: null };
       }
-      return { ...this.settleStudyStep(context, rating, now), photoEntryId: null };
+      return this.settleStudyStep(context, rating, now);
     }
     if (trimPythonWhitespace(answerText).length === 0) {
-      return { text: INVALID_ANSWER_REPLY, promptId: null, photoEntryId: null };
+      return { text: INVALID_ANSWER_REPLY, promptId: null };
     }
 
     const evaluated = await this.evaluateAnswer(context, answerText);
     if (evaluated.status === EvaluationStatus.RATE_LIMITED) {
-      return { text: EVALUATION_RATE_LIMIT_REPLY, promptId: null, photoEntryId: null };
+      return { text: EVALUATION_RATE_LIMIT_REPLY, promptId: null };
     }
     if (evaluated.status !== EvaluationStatus.VALID || evaluated.evaluation === null) {
-      return { text: EVALUATION_ERROR_REPLY, promptId: null, photoEntryId: null };
+      return { text: EVALUATION_ERROR_REPLY, promptId: null };
+    }
+    if (this.inboxById(eventId)?.status !== "pending") {
+      return { text: STALE_PROMPT_REPLY, promptId: null };
     }
     if (this.store.recordAnswer(context.prompt.id, answerText, evaluated.evaluation, now) === null) {
-      return { text: STUDY_STORAGE_ERROR_REPLY, promptId: null, photoEntryId: null };
+      return { text: STUDY_STORAGE_ERROR_REPLY, promptId: null };
     }
     const persisted = this.store.currentAnswerContext();
     if (persisted === null || persisted.draft === null) {
-      return { text: STALE_PROMPT_REPLY, promptId: null, photoEntryId: null };
+      return { text: STALE_PROMPT_REPLY, promptId: null };
     }
     const choices = allowedRatings(persisted.draft.evaluation.grade);
-    const photoEntryId = this.store.getEntryImage(persisted.entry.id) === null
-      ? null
-      : persisted.entry.id;
+    const image = this.store.getEntryImage(persisted.entry.id);
+    const photo = image && (persisted.sense === null || persisted.sense.id === image.senseId)
+      ? image
+      : undefined;
     if (persisted.draft.evaluation.grade === EvaluationGrade.INCORRECT) {
       return {
         ...this.settleStudyStep(persisted, "again", now),
-        photoEntryId,
+        photo,
       };
     }
     return {
       text: formatStudyEvaluation(persisted, choices),
       promptId: persisted.prompt.id,
-      photoEntryId,
+      photo,
     };
   }
 
@@ -1241,134 +1332,170 @@ export class VocabularyCompanion extends DurableObject<Env> {
   private async recordDeliveryIntent(dedupeKey: string, now: Date): Promise<void> {
     const event = this.findByDedupeKey(dedupeKey);
     if (event === null || event.status !== "ready") return;
-    if (event.prepared_target_id === null || event.response_text === null) return;
+    if (event.study_phase !== "question" || event.prepared_target_id === null || event.response_text === null) return;
+    const contentFingerprint = await sha256Hex(event.response_text);
+    if (!this.deliveryPrompt(event)) return;
     this.store.recordDeliveryIntent(event.prepared_target_id, {
       deliveryId: event.dedupe_key,
-      contentFingerprint: await sha256Hex(event.response_text),
+      contentFingerprint,
       now,
     });
   }
 
-  private async deliverEvent(eventId: number): Promise<boolean> {
+  private deliveryPrompt(event: InboxRow) {
+    const row = this.ctx.storage.sql.exec<{
+      id: number;
+      status: StudyPromptStatus;
+      prompt_text: string;
+      evaluator_grade: EvaluationGrade | null;
+    }>(
+      `SELECT p.id, p.status, p.prompt_text, d.evaluator_grade FROM inbox_events e
+       JOIN study_prompts p ON p.id = e.prepared_target_id
+       JOIN study_sessions s ON s.id = p.session_id
+       LEFT JOIN answer_drafts d ON d.prompt_id = p.id
+       WHERE e.id = ? AND e.status = 'ready' AND p.id = ? AND s.status = 'active'
+         AND ((e.study_phase = 'question' AND p.status IN ('prepared', 'delivered'))
+           OR (e.study_phase = 'evaluation' AND p.status = 'answered'))`,
+      event.id,
+      event.prepared_target_id,
+    ).next();
+    return row.done ? undefined : row.value;
+  }
+
+  private async deliverEvent(eventId: number): Promise<void> {
     const event = this.inboxById(eventId);
-    if (event === null || event.status !== "ready" || event.response_text === null) return false;
-    if (
-      event.prepared_target_id !== null &&
-      !this.deliveryTargetActive(event.prepared_target_id)
-    ) {
+    if (event === null || event.status !== "ready" || event.response_text === null) return;
+    const prompt = event.prepared_target_id === null ? undefined : this.deliveryPrompt(event);
+    if ((event.prepared_target_id !== null && !prompt) || event.response_text === "") {
       this.completeDelivery(event.id);
-      return false;
+      return;
     }
+    const actions = !prompt ? [] : prompt.evaluator_grade === null
+      ? ["hint", SHOW_ANSWER]
+      : allowedRatings(prompt.evaluator_grade);
     let chunks: string[] | undefined;
     let photoAfterChunk: number | null = null;
-    if (event.photo_entry_id !== null && event.prepared_target_id !== null) {
-      const prompt = rows(this.ctx.storage.sql.exec<{
-        prompt_text: string;
-        evaluator_grade: EvaluationGrade | null;
-      }>(
-        `SELECT p.prompt_text, d.evaluator_grade FROM study_prompts p
-         LEFT JOIN answer_drafts d ON d.prompt_id = p.id
-         WHERE p.id = ?`,
-        event.prepared_target_id,
-      ))[0];
-      // Both an automatic next question and effort choices belong after the
-      // reveal's image. Keep the full response stable for receipts and retries.
-      if (prompt !== undefined) {
-        const continuation = prompt.evaluator_grade === null
-          ? prompt.prompt_text
-          : formatStudyEffortChoices(allowedRatings(prompt.evaluator_grade));
-        if (continuation !== "" && event.response_text.endsWith(`\n\n${continuation}`)) {
-          chunks = splitTelegramMessage(
-            event.response_text.slice(0, -(continuation.length + 2)),
-          );
-          photoAfterChunk = chunks.length;
-          chunks.push(...splitTelegramMessage(continuation));
-        }
+    if (event.photo_sense_id !== null && prompt) {
+      const continuation = prompt.evaluator_grade === null
+        ? prompt.prompt_text
+        : formatStudyEffortChoices(allowedRatings(prompt.evaluator_grade));
+      if (continuation !== "" && event.response_text.endsWith(`\n\n${continuation}`)) {
+        chunks = splitTelegramMessage(event.response_text.slice(0, -(continuation.length + 2)));
+        photoAfterChunk = chunks.length;
+        chunks.push(...splitTelegramMessage(continuation));
       }
     }
     chunks ??= splitTelegramMessage(event.response_text);
-    if (event.response_text === "" || event.next_chunk_index >= chunks.length) {
-      this.completeDelivery(event.id);
-      return false;
-    }
-    let finalTextDelivered = false;
-    try {
-      const sent = await this.telegram.sendText(chunks[event.next_chunk_index]!);
-      const messageIds = [...this.deliveredMessageIds(event), ...sent];
-      const next = event.next_chunk_index + 1;
-      if (next >= chunks.length) {
-        await this.confirmDelivery(event, messageIds);
-        finalTextDelivered = true;
-      } else {
-        rows(this.ctx.storage.sql.exec(
-          `UPDATE inbox_events
-           SET next_chunk_index = ?, attempt_count = 0, payload = ?, updated_at = ?, last_error = NULL
-           WHERE id = ? AND status = 'ready'`,
-          next,
-          JSON.stringify(messageIds),
-          timestamp(),
-          event.id,
-        ));
-        if (next === photoAfterChunk) {
-          // Persist the text cursor before optional work: neither the reveal nor
-          // its photo is replayed if the next question needs a retry or restart.
-          await this.deliverEventPhoto(event);
-          rows(this.ctx.storage.sql.exec(
-            "UPDATE inbox_events SET updated_at = ? WHERE id = ? AND status = 'ready'",
-            timestamp(),
-            event.id,
-          ));
+    const messageIds = this.deliveredMessageIds(event);
+    if (event.next_chunk_index < chunks.length) {
+      if ((this.ctx.storage.kv.get<number>("telegram-retry-at") ?? 0) > Date.now()) return;
+      const buttons = event.next_chunk_index === chunks.length - 1
+        ? actions.map((action) => ({
+            text: action[0]!.toUpperCase() + action.slice(1),
+            callback_data: `study:${event.id}:${action}`,
+          }))
+        : undefined;
+      try {
+        messageIds.push(await this.telegram.sendChunk(chunks[event.next_chunk_index]!, buttons));
+      } catch (error) {
+        this.recordRateLimit(error);
+        if (prompt && !this.deliveryPrompt(event)) {
+          this.completeDelivery(event.id);
+          return;
         }
-        await this.rescheduleIfActionable();
-        return false;
+        return this.failSend(event, error);
       }
-    } catch {
-      const attempts = event.attempt_count + 1;
-      if (attempts < SEND_RETRY_DELAYS_SECONDS.length) {
-        rows(this.ctx.storage.sql.exec(
-          `UPDATE inbox_events
-           SET attempt_count = ?, updated_at = ?, last_error = 'telegram_delivery_failed'
-           WHERE id = ? AND status = 'ready'`,
-          attempts,
-          timestamp(),
-          event.id,
-        ));
-        await this.rescheduleIfActionable();
-        return true;
+      if (prompt && !this.deliveryPrompt(event)) {
+        this.completeDelivery(event.id);
+        return;
       }
-      // Terminal failure: the prompt stays prepared, so it is never answerable
-      // and the next tick may retry it.
-      if (event.prepared_target_id !== null) {
-        this.store.recordDeliveryFailure(event.prepared_target_id, {
-          error: "telegram_delivery_failed",
-          deliveryId: event.dedupe_key,
-        });
+      if (messageIds.length < chunks.length || prompt?.status === StudyPromptStatus.PREPARED) {
+        this.ctx.storage.sql.exec(
+          `UPDATE inbox_events SET next_chunk_index = ?, attempt_count = 0,
+             payload = ?, updated_at = ?, last_error = NULL WHERE id = ? AND status = 'ready'`,
+          messageIds.length, JSON.stringify(messageIds), timestamp(), event.id,
+        );
       }
-      rows(this.ctx.storage.sql.exec(
-        `UPDATE inbox_events
-         SET status = 'failed', attempt_count = ?, updated_at = ?,
-             last_error = 'telegram_delivery_failed', payload = NULL,
-             visual_intent = NULL, photo_entry_id = NULL
-         WHERE id = ? AND status = 'ready'`,
-        attempts,
-        timestamp(),
-        event.id,
-      ));
-      console.error(JSON.stringify({
-        event: "inbox_delivery_failed",
-        eventId: event.id,
-        kind: event.kind,
-        attemptCount: attempts,
-      }));
-      return false;
+      if (messageIds.length < chunks.length) {
+        if (messageIds.length === photoAfterChunk) {
+          await this.deliverEventPhoto(event);
+          this.ctx.storage.sql.exec(
+            "UPDATE inbox_events SET updated_at = ? WHERE id = ? AND status = 'ready'",
+            timestamp(), event.id,
+          );
+        }
+        return;
+      }
     }
-
-    if (!finalTextDelivered) return false;
+    if (prompt?.status === StudyPromptStatus.PREPARED) {
+      const contentFingerprint = await sha256Hex(event.response_text);
+      if (!this.deliveryPrompt(event)) {
+        this.completeDelivery(event.id);
+        return;
+      }
+      if (!this.store.recordDelivery(prompt.id, {
+        deliveryId: messageIds.join(","),
+        contentFingerprint,
+      })) {
+        this.ctx.storage.sql.exec(
+          `UPDATE inbox_events SET attempt_count = MIN(attempt_count + 1, ?),
+             updated_at = ?, last_error = 'receipt_pending' WHERE id = ? AND status = 'ready'`,
+          SEND_RETRY_DELAYS_SECONDS.length, timestamp(), event.id,
+        );
+        return;
+      }
+    }
+    if (prompt && actions.length) {
+      this.ctx.storage.kv.put<StudyControls>("study-controls", {
+        eventId: event.id, messageId: messageIds[messageIds.length - 1]!, promptId: prompt.id, actions,
+      });
+    }
     this.completeDelivery(event.id);
-    if (photoAfterChunk === null) {
+    if (photoAfterChunk === null && event.photo_entry_id !== null) {
       this.ctx.waitUntil(this.deliverEventPhoto(event));
     }
-    return false;
+  }
+
+  private failSend(event: InboxRow, error: unknown): void {
+    const attempts = event.attempt_count + 1;
+    if (attempts < SEND_RETRY_DELAYS_SECONDS.length &&
+        !(error instanceof TelegramSendError && error.permanent)) {
+      this.ctx.storage.sql.exec(
+        `UPDATE inbox_events
+         SET attempt_count = ?, updated_at = ?, last_error = 'telegram_delivery_failed'
+         WHERE id = ? AND status = 'ready'`,
+        attempts, timestamp(), event.id,
+      );
+      return;
+    }
+    if (event.prepared_target_id !== null) {
+      this.store.recordDeliveryFailure(event.prepared_target_id, {
+        error: "telegram_delivery_failed",
+        deliveryId: event.dedupe_key,
+      });
+    }
+    this.ctx.storage.sql.exec(
+      `UPDATE inbox_events
+       SET status = 'failed', attempt_count = ?, updated_at = ?,
+           last_error = 'telegram_delivery_failed', payload = NULL,
+           visual_intent = NULL, photo_entry_id = NULL, photo_sense_id = NULL
+       WHERE id = ? AND status = 'ready'`,
+      attempts, timestamp(), event.id,
+    );
+    console.error(JSON.stringify({
+      event: "inbox_delivery_failed",
+      eventId: event.id,
+      kind: event.kind,
+      attemptCount: attempts,
+    }));
+  }
+
+  private recordRateLimit(error: unknown): boolean {
+    if (!(error instanceof TelegramSendError) || (error.status !== 429 && !error.retryAfter)) return false;
+    const until = Date.now() + (error.retryAfter || SEND_RETRY_DELAYS_SECONDS[0]) * 1_000;
+    const previous = this.ctx.storage.kv.get<number>("telegram-retry-at") ?? 0;
+    this.ctx.storage.kv.put("telegram-retry-at", Math.max(previous, until));
+    return true;
   }
 
   private async deliverEventPhoto(event: InboxRow): Promise<void> {
@@ -1396,6 +1523,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
       this.logOptionalPhotoFailure(event.id, "intent", "invalid");
       return null;
     }
+    if (image.senseId !== event.photo_sense_id) return null;
     const senseIndex = entry.senses.findIndex((sense) => sense.id === image.senseId);
     const sense = entry.senses[senseIndex];
     if (sense === undefined) {
@@ -1426,6 +1554,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
     }
     return {
       eventId: event.id,
+      senseId: image.senseId,
       entryId: entry.id,
       fileId: image.telegramFileId,
       candidate,
@@ -1456,22 +1585,18 @@ export class VocabularyCompanion extends DurableObject<Env> {
         this.logOptionalPhotoFailure(request.eventId, "image_search", "unavailable");
         return;
       }
-      this.store.saveEntryImageCandidate(request.entryId, candidate);
-      const persisted = this.store.getEntryImage(request.entryId);
-      if (
-        persisted?.photoUrl !== null &&
-        persisted?.photoUrl !== undefined &&
-        persisted.caption !== null &&
-        persisted.sourceUrl !== null
-      ) {
-        candidate = {
-          photoUrl: persisted.photoUrl,
-          caption: persisted.caption,
-          sourceUrl: persisted.sourceUrl,
-        };
-        fileId = persisted.telegramFileId;
+      const current = this.store.getEntryImage(request.entryId);
+      if (!current || current.senseId !== request.senseId ||
+          current.query !== request.lookup.intent.query || current.category !== request.lookup.intent.category ||
+          current.description !== request.lookup.intent.description) return;
+      if (current.photoUrl !== null && current.caption !== null && current.sourceUrl !== null) {
+        candidate = { photoUrl: current.photoUrl, caption: current.caption, sourceUrl: current.sourceUrl };
+        fileId = current.telegramFileId;
+      } else if (!this.store.saveEntryImageCandidate(request.entryId, candidate)) {
+        return;
       }
     }
+    if ((this.ctx.storage.kv.get<number>("telegram-retry-at") ?? 0) > Date.now()) return;
     try {
       const receipt = await this.telegram.sendPhoto(
         fileId ?? candidate.photoUrl,
@@ -1481,10 +1606,14 @@ export class VocabularyCompanion extends DurableObject<Env> {
         this.store.attachEntryImageReceipt(request.entryId, {
           telegramFileId: receipt.fileId,
           telegramFileUniqueId: receipt.fileUniqueId,
-        });
+        }, candidate.photoUrl);
       }
       return;
-    } catch {
+    } catch (error) {
+      if (this.recordRateLimit(error)) {
+        await this.rescheduleIfActionable();
+        return;
+      }
       if (fileId === null) {
         this.logOptionalPhotoFailure(request.eventId, "telegram", "rejected");
         return;
@@ -1493,14 +1622,17 @@ export class VocabularyCompanion extends DurableObject<Env> {
 
     // Telegram file IDs are durable but can become unusable. Fall back to the
     // persisted source URL once, then replace the cached receipt on success.
-    this.store.clearEntryImageReceipt(request.entryId);
+    const current = this.store.getEntryImage(request.entryId);
+    if (current?.photoUrl !== candidate.photoUrl || current.senseId !== request.senseId) return;
+    this.store.clearEntryImageReceipt(request.entryId, candidate.photoUrl);
     try {
       const receipt = await this.telegram.sendPhoto(candidate.photoUrl, candidate.caption);
       this.store.attachEntryImageReceipt(request.entryId, {
         telegramFileId: receipt.fileId,
         telegramFileUniqueId: receipt.fileUniqueId,
-      });
-    } catch {
+      }, candidate.photoUrl);
+    } catch (error) {
+      if (this.recordRateLimit(error)) await this.rescheduleIfActionable();
       this.logOptionalPhotoFailure(request.eventId, "telegram", "rejected");
     }
   }
@@ -1528,17 +1660,12 @@ export class VocabularyCompanion extends DurableObject<Env> {
     }
   }
 
-  /** Every chunk landed, so the prompt this response carried is now answerable. */
-  private async confirmDelivery(event: InboxRow, messageIds: readonly number[]): Promise<void> {
-    if (event.prepared_target_id === null || event.response_text === null) return;
-    if (messageIds.length === 0) throw new Error("Telegram delivery returned no message ids");
-    this.store.recordDelivery(event.prepared_target_id, {
-      deliveryId: messageIds.join(","),
-      contentFingerprint: await sha256Hex(event.response_text),
-    });
+  private studyPhase(promptId: number | null): InboxRow["study_phase"] {
+    if (promptId === null) return null;
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM answer_drafts WHERE prompt_id = ?", promptId,
+    ).next().done ? "question" : "evaluation";
   }
-
-  // ----------------------------------------------------------- inbox storage
 
   private insertReadyEvent(
     dedupeKey: string,
@@ -1576,8 +1703,8 @@ export class VocabularyCompanion extends DurableObject<Env> {
     rows(this.ctx.storage.sql.exec(
       `INSERT INTO inbox_events
         (dedupe_key, kind, status, payload, prepared_target_id, normalized_key,
-         coalesced_to_event_id, response_text, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         coalesced_to_event_id, response_text, created_at, updated_at, study_phase)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       dedupeKey,
       kind,
       status,
@@ -1588,6 +1715,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
       responseText,
       createdAt,
       createdAt,
+      status === "ready" ? this.studyPhase(preparedTargetId) : null,
     ));
   }
 
@@ -1595,17 +1723,19 @@ export class VocabularyCompanion extends DurableObject<Env> {
     id: number,
     response: string,
     preparedTargetId: number | null,
-    photoEntryId: number | null = null,
+    photo?: StudyPreparation["photo"],
   ): void {
     rows(this.ctx.storage.sql.exec(
       `UPDATE inbox_events
        SET status = 'ready', response_text = ?, visual_intent = NULL,
-           photo_entry_id = ?, payload = NULL, prepared_target_id = ?,
+           photo_entry_id = ?, photo_sense_id = ?, payload = NULL, prepared_target_id = ?, study_phase = ?,
            next_chunk_index = 0, attempt_count = 0, updated_at = ?, last_error = NULL
        WHERE id = ? AND status IN ('pending', 'waiting')`,
       response,
-      photoEntryId,
+      photo?.entryId ?? null,
+      photo?.senseId ?? null,
       preparedTargetId,
+      this.studyPhase(preparedTargetId),
       timestamp(),
       id,
     ));
@@ -1615,7 +1745,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
     rows(this.ctx.storage.sql.exec(
       `UPDATE inbox_events
        SET status = 'completed', payload = NULL, response_text = NULL,
-           visual_intent = NULL, photo_entry_id = NULL,
+           visual_intent = NULL, photo_entry_id = NULL, photo_sense_id = NULL,
            updated_at = ?, last_error = NULL
        WHERE id = ? AND status = 'ready'`,
       timestamp(),
@@ -1627,7 +1757,7 @@ export class VocabularyCompanion extends DurableObject<Env> {
     rows(this.ctx.storage.sql.exec(
       `UPDATE inbox_events
        SET status = 'failed', payload = NULL, response_text = NULL,
-           visual_intent = NULL, photo_entry_id = NULL, updated_at = ?, last_error = ?
+           visual_intent = NULL, photo_entry_id = NULL, photo_sense_id = NULL, updated_at = ?, last_error = ?
        WHERE id = ?`,
       timestamp(),
       reason,
@@ -1650,33 +1780,12 @@ export class VocabularyCompanion extends DurableObject<Env> {
    * user has seen the evaluation, even while its image and effort choices are
    * still in flight.
    */
-  private latestTargetWasDelivered(promptId: number): boolean {
-    const latest = rows(
-      this.ctx.storage.sql.exec<{ status: InboxStatus; next_chunk_index: number }>(
-        `SELECT status, next_chunk_index FROM inbox_events
-         WHERE prepared_target_id = ?
-         ORDER BY id DESC LIMIT 1`,
-        promptId,
-      ),
-    )[0];
-    return latest?.status === "completed" ||
-      (latest?.status === "ready" && latest.next_chunk_index > 0);
-  }
-
-  private deliveryTargetActive(promptId: number): boolean {
-    const target = rows(
-      this.ctx.storage.sql.exec<{ status: StudyPromptStatus }>(
-        `SELECT p.status FROM study_prompts p
-         JOIN study_sessions s ON s.id = p.session_id
-         WHERE p.id = ? AND s.status = 'active'`,
-        promptId,
-      ),
-    )[0];
-    return (
-      target?.status === StudyPromptStatus.PREPARED ||
-      target?.status === StudyPromptStatus.DELIVERED ||
-      target?.status === StudyPromptStatus.ANSWERED
-    );
+  private latestTarget(promptId: number): InboxRow | undefined {
+    return rows(this.ctx.storage.sql.exec<InboxRow>(
+      `SELECT * FROM inbox_events WHERE prepared_target_id = ? AND study_phase = 'evaluation'
+       ORDER BY id DESC LIMIT 1`,
+      promptId,
+    ))[0];
   }
 
   private async rescheduleIfActionable(): Promise<void> {
@@ -1709,6 +1818,11 @@ export class VocabularyCompanion extends DurableObject<Env> {
       const delay = SEND_RETRY_DELAYS_SECONDS[event.attempt_count - 1];
       const retryAt = Date.parse(event.updated_at) + (delay ?? 0) * 1_000;
       if (Number.isFinite(retryAt) && retryAt > Date.now()) scheduledAt = retryAt;
+    }
+    const retryAt = this.ctx.storage.kv.get<number>("telegram-retry-at");
+    if (retryAt !== undefined) {
+      if (retryAt > Date.now()) scheduledAt = Math.max(scheduledAt, retryAt);
+      else this.ctx.storage.kv.delete("telegram-retry-at");
     }
     await this.ctx.storage.setAlarm(scheduledAt);
   }

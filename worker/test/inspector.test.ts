@@ -46,11 +46,15 @@ describe("vocabulary inspector projection", () => {
           (7, 3, 4, 'reverse', 'review', 36.0, 4.0, '2026-09-15T00:00:00Z', '2026-09-15T00:00:00Z', '2026-08-11T00:00:00Z', 3, 0, 'fsrs', '6', 'fsrs-6-default', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 0.9, '2026-06-01', NULL, '2026-06-01T00:00:00Z');
       `);
 
+      state.storage.sql.exec(`
+        INSERT INTO study_sessions (id, mode, status, started_at, completed_at, local_date)
+        VALUES (1, 'test_forward', 'completed', '2026-08-12T00:00:00Z', '2026-08-12T00:05:00Z', '2026-08-12');
+      `);
       for (let id = 1; id <= 4; id += 1) {
         const reviewedAt = `2026-08-${String(9 + id).padStart(2, "0")}T00:00:00Z`;
         state.storage.sql.exec(
           `INSERT INTO review_attempts
-            (id, card_id, source, rating, submitted_answer, evaluator_grade,
+            (id, card_id, session_id, source, rating, submitted_answer, evaluator_grade,
              evaluation_feedback, reviewed_at, before_state, before_stability,
              before_difficulty, before_due_at, before_effective_due_at,
              before_last_review_at, before_repetitions, before_lapses, after_state,
@@ -59,7 +63,7 @@ describe("vocabulary inspector projection", () => {
              after_lapses, scheduler_kind, scheduler_version, parameters_version,
              parameter_fingerprint, desired_retention, is_same_session_retry,
              retry_of_attempt_id, legacy_source, legacy_id, created_at)
-           VALUES (?, 3, 'review', ?, 'answer', 'correct', 'Accurate.', ?,
+           VALUES (?, 3, ?, 'review', ?, 'answer', 'correct', 'Accurate.', ?,
              'review', 20.0, 5.0, '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z',
              '2026-08-01T00:00:00Z', ?, 0, 'review', 45.0, 5.0,
              '2026-09-20T00:00:00Z', '2026-09-20T00:00:00Z', ?, ?, 0,
@@ -67,6 +71,7 @@ describe("vocabulary inspector projection", () => {
              'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
              0.9, 0, NULL, NULL, NULL, ?)`,
           id,
+          id === 3 ? 1 : null,
           id === 4 ? "easy" : "good",
           reviewedAt,
           id - 1,
@@ -84,7 +89,7 @@ describe("vocabulary inspector projection", () => {
         unseen: 1,
         learning: 1,
         memorized: 1,
-        due: 2,
+        due: 1,
       });
       expect(result.generatedAt).toBe("2026-08-14T00:00:00.500Z");
       expect(result.memorizedStabilityDays).toBe(30);
@@ -95,7 +100,7 @@ describe("vocabulary inspector projection", () => {
         due: entry.due,
         weakestStability: entry.weakestStability,
       }))).toEqual([
-        { displayText: "Lachrymose", status: "unseen", due: true, weakestStability: null },
+        { displayText: "Lachrymose", status: "unseen", due: false, weakestStability: null },
         { displayText: "Obdurate", status: "learning", due: true, weakestStability: 29.9 },
         { displayText: "Pro forma", status: "memorized", due: false, weakestStability: 30 },
       ]);
@@ -105,6 +110,9 @@ describe("vocabulary inspector projection", () => {
         "projected from assumptions",
       ]);
       expect(result.entries[2]!.cards).toHaveLength(3);
+      expect(result.entries[0]!.nextDueAt).toBeNull();
+      expect(result.entries[2]!.nextDueAt).toBe("2026-09-10T00:00:00Z");
+      expect(result.entries[1]!.recentAttempts[1]!.source).toBe("test_forward");
       expect(result.entries[1]!.recentAttempts.map((attempt) => attempt.id)).toEqual([4, 3, 2]);
       expect(result.entries[1]!.recentAttempts[0]).toMatchObject({
         rating: "easy",
@@ -112,6 +120,56 @@ describe("vocabulary inspector projection", () => {
         source: "review",
         reviewedAt: "2026-08-13T00:00:00Z",
       });
+    });
+  });
+
+  it("uses the local burial boundary and only schedules seen cards at their effective due time", async () => {
+    await runInDurableObject(stub(), (_instance, state) => {
+      state.storage.sql.exec(`
+        INSERT INTO vocabulary_entries
+          (id, display_text, normalized_text, date_added, last_reviewed, review_status)
+        VALUES
+          (1, 'Acute', 'acute', '2026-08-01T00:00:00Z', '2026-08-13T23:00:00Z', 'reviewed'),
+          (2, 'Legacy', 'legacy', '2026-08-01T00:00:00Z', '2026-08-08T00:00:00Z', 'reviewed');
+        INSERT INTO vocabulary_senses
+          (id, entry_id, definition, part_of_speech, example_sentence, date_added)
+        VALUES
+          (1, 1, 'sharp', 'adjective', 'An acute angle.', '2026-08-01T00:00:00Z'),
+          (2, 1, 'severe', 'adjective', 'Acute pain.', '2026-08-01T00:00:00Z');
+        INSERT INTO vocabulary_cards
+          (id, entry_id, sense_id, direction, state, stability, difficulty, due_at,
+           effective_due_at, last_review_at, repetitions, scheduler_kind,
+           scheduler_version, parameters_version, parameter_fingerprint,
+           desired_retention, buried_until_local_date, created_at)
+        VALUES
+          (1, 1, NULL, 'forward', 'new', NULL, NULL, '2026-08-01T00:00:00Z',
+           '2026-08-01T00:00:00Z', NULL, 0, 'fsrs', '6', 'default', 'a', 0.9, NULL, '2026-08-01T00:00:00Z'),
+          (2, 1, 1, 'reverse', 'review', 3, 5, '2026-08-12T00:00:00Z',
+           '2026-08-12T00:00:00Z', '2026-08-10T00:00:00Z', 1, 'fsrs', '6', 'default', 'a', 0.9, '2026-08-14', '2026-08-01T00:00:00Z'),
+          (3, 1, 2, 'reverse', 'relearning', 1, 5, '2026-08-14T12:00:00Z',
+           '2026-08-14T16:00:00.001Z', '2026-08-13T23:00:00.500Z', 2, 'fsrs', '6', 'default', 'a', 0.9, NULL, '2026-08-01T00:00:00Z');
+      `);
+
+      const before = readInspectorData(state.storage, "2026-08-14T15:59:59Z");
+      expect(before.entries[0]).toMatchObject({
+        due: false,
+        nextDueAt: "2026-08-14T16:00:00.001Z",
+        lastReviewed: "2026-08-13T23:00:00.500Z",
+      });
+      expect(before.entries[0]!.cards[1]!.buried).toBe(true);
+      expect(before.entries[1]!.lastReviewed).toBe("2026-08-08T00:00:00Z");
+
+      const midnight = "2026-08-14T16:00:00Z";
+      const local = readInspectorData(state.storage, midnight);
+      expect(local.timeZone).toBe("Asia/Kuala_Lumpur");
+      expect(local.entries[0]).toMatchObject({ due: true, nextDueAt: "2026-08-12T00:00:00Z" });
+      expect(local.entries[0]!.cards[1]!.buried).toBe(false);
+
+      const utc = readInspectorData(state.storage, midnight, "UTC");
+      expect(utc.timeZone).toBe("UTC");
+      expect(utc.summary.due).toBe(0);
+      const effective = readInspectorData(state.storage, "2026-08-14T16:00:00.001Z", "UTC");
+      expect(effective.summary.due).toBe(1);
     });
   });
 
